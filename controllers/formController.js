@@ -4,6 +4,7 @@ const ClientProfile = require('../models/ClientProfile');
 const Admin = require('../models/Admin');
 const mongoose = require('mongoose');
 const path = require('path');
+const { encryptPassword, extractPasswordFromText } = require('../utils/crypto');
 
 // Helper to calculate age from DOB (Formula: Current Year - Year of Birth)
 const calculateAge = (dob) => {
@@ -585,11 +586,22 @@ exports.submitPublicForm = async (req, res) => {
           cleanDocTitle = f.originalname ? f.originalname.replace(/\.[^/.]+$/, '') : 'Document';
         }
 
+        const clientPwd = bodyData[`password_${fieldName}`] || 
+                          bodyData[`pwd_${fieldName}`] || 
+                          bodyData[`docPassword_${cleanDocTitle}`] || 
+                          bodyData[`password_${cleanDocTitle}`] || 
+                          bodyData.documentPassword || 
+                          bodyData.pdfPassword || 
+                          '';
+        const extractedPwd = (typeof clientPwd === 'string' ? clientPwd.trim() : '') || extractPasswordFromText(bodyData.notes);
+        const encPwd = extractedPwd ? encryptPassword(extractedPwd) : '';
+
         uploadedList.push({
           name: cleanDocTitle,
           fileUrl,
           docType: fieldName,
-          notes: 'Link Submission'
+          notes: 'Link Submission',
+          password: encPwd
         });
 
         if (standardMap[fieldName] && !docFieldUpdates[standardMap[fieldName]]) {
@@ -735,9 +747,16 @@ exports.submitPublicForm = async (req, res) => {
           docType: up.docType || 'General Document',
           category: 'Client Submission',
           notes: up.notes,
+          password: up.password || '',
           uploadedAt: new Date(),
           uploadedByName: 'Client (Online Form)'
         });
+        if (up.password) {
+          if (!client.documentPasswords) client.documentPasswords = new Map();
+          client.documentPasswords.set(up.name, up.password);
+          client.documentPasswords.set(up.fileUrl, up.password);
+          client.markModified('documentPasswords');
+        }
       });
 
       // Append/Update applicants if provided

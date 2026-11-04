@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const ClientProfile = require('../models/ClientProfile');
 const ShareLink = require('../models/ShareLink');
+const { encryptPassword, decryptPassword, extractPasswordFromText } = require('../utils/crypto');
 
 // Helper to calculate age from DOB (Formula: Current Year - Year of Birth)
 const calculateAge = (dob) => {
@@ -299,7 +300,7 @@ exports.getClientById = async (req, res) => {
     const clientData = client.toObject();
     clientData.documentCustomTitles = mapToPlainObject(client.documentCustomTitles);
     clientData.documentNotes = mapToPlainObject(client.documentNotes);
-    clientData.documentPasswords = mapToPlainObject(client.documentPasswords);
+    clientData.documentPasswords = mapPasswordsToPlainObject(client.documentPasswords, client);
     clientData.documentsList = documents;
     clientData.cibilReports = cibilReports;
     clientData.creditInfo = creditInfo;
@@ -640,14 +641,19 @@ exports.addClientDocument = async (req, res) => {
       return res.status(400).json({ success: false, message: 'No file uploaded' });
     }
 
-    const { docType, docName, documentName, category, folderId, notes } = req.body;
+    const { docType, docName, documentName, category, folderId, notes, password } = req.body;
     const cleanDocName = (docName || documentName || '').trim();
     const baseCategory = category || (docType && docType !== 'otherDocs' && docType !== 'customDocument' ? docType : 'Document');
     const uploaderName = req.user?.name || 'Staff';
     const addedDocNames = [];
 
+    // Extract password if provided explicitly, or check if entered in notes
+    const rawPassword = (password || '').trim() || extractPasswordFromText(notes);
+    const encPassword = rawPassword ? encryptPassword(rawPassword) : '';
+
     if (!client.customDocuments) client.customDocuments = [];
     if (!client.otherDocs) client.otherDocs = [];
+    if (!client.documentPasswords) client.documentPasswords = new Map();
 
     // If target is a custom folder
     let targetFolderId = folderId;
@@ -705,6 +711,7 @@ exports.addClientDocument = async (req, res) => {
           fileUrl: fileUrl,
           category: `Folder: ${targetFolder.folderName || targetFolder.name}`,
           notes: notes || '',
+          password: encPassword,
           uploadedAt: new Date(),
           uploadedByName: uploaderName
         });
@@ -716,6 +723,7 @@ exports.addClientDocument = async (req, res) => {
           docType: docType || 'document',
           category: baseCategory || 'General Documents',
           notes: notes || '',
+          password: encPassword,
           uploadedAt: new Date(),
           uploadedByName: uploaderName
         });
@@ -727,6 +735,13 @@ exports.addClientDocument = async (req, res) => {
       if (notes && cleanDocName) {
         if (!client.documentNotes) client.documentNotes = new Map();
         client.documentNotes.set(cleanDocName, notes);
+      }
+      if (rawPassword) {
+        if (!client.documentPasswords) client.documentPasswords = new Map();
+        if (cleanDocName) client.documentPasswords.set(cleanDocName, encPassword);
+        client.documentPasswords.set(displayName, encPassword);
+        client.documentPasswords.set(fileUrl, encPassword);
+        client.markModified('documentPasswords');
       }
 
       addedDocNames.push(displayName);
@@ -1164,6 +1179,9 @@ exports.uploadFolderDocument = async (req, res) => {
     }
 
     const cleanDocName = (req.body.documentName || req.body.docName || '').trim();
+    const docNotes = (req.body.notes || '').trim();
+    const rawPassword = (req.body.password || '').trim() || extractPasswordFromText(docNotes);
+    const encPassword = rawPassword ? encryptPassword(rawPassword) : '';
     const uploaderName = req.user?.name || 'Staff/Admin';
     const folderTitle = folder.folderName || folder.name || 'Folder';
     const addedNames = [];
@@ -1176,9 +1194,20 @@ exports.uploadFolderDocument = async (req, res) => {
         name: displayName,
         fileUrl: fileUrl,
         category: `Folder: ${folderTitle}`,
+        notes: docNotes,
+        password: encPassword,
         uploadedAt: new Date(),
         uploadedByName: uploaderName
       });
+
+      if (rawPassword) {
+        if (!client.documentPasswords) client.documentPasswords = new Map();
+        if (cleanDocName) client.documentPasswords.set(cleanDocName, encPassword);
+        client.documentPasswords.set(displayName, encPassword);
+        client.documentPasswords.set(fileUrl, encPassword);
+        client.markModified('documentPasswords');
+      }
+
       addedNames.push(displayName);
     });
 
@@ -1829,6 +1858,69 @@ const mapToPlainObject = (m) => {
   return plain;
 };
 
+// Comprehensive passwords mapper that automatically decrypts and cross-indexes by title, name, url & id
+const mapPasswordsToPlainObject = (m, profile) => {
+  const plain = {};
+  if (m) {
+    if (m instanceof Map) {
+      m.forEach((val, k) => {
+        const original = desanitizeMapKey(k);
+        const dec = decryptPassword(val);
+        plain[original] = dec;
+        plain[k] = dec;
+      });
+    } else if (typeof m === 'object') {
+      Object.keys(m).forEach(k => {
+        const original = desanitizeMapKey(k);
+        const dec = decryptPassword(m[k]);
+        plain[original] = dec;
+        plain[k] = dec;
+      });
+    }
+  }
+
+  // Also harvest from customDocuments, customFolders, and document notes
+  if (profile) {
+    (profile.customDocuments || []).forEach(cd => {
+      const pwd = decryptPassword(cd.password) || extractPasswordFromText(cd.notes);
+      if (pwd) {
+        if (cd.name) plain[cd.name] = pwd;
+        if (cd.fileTitle) plain[cd.fileTitle] = pwd;
+        if (cd.fileUrl) plain[cd.fileUrl] = pwd;
+        if (cd._id) plain[cd._id.toString()] = pwd;
+        const norm = getNormalizedDocName(cd.name);
+        if (norm) plain[norm] = pwd;
+      }
+    });
+
+    (profile.customFolders || []).forEach(f => {
+      (f.documents || []).forEach(d => {
+        const pwd = decryptPassword(d.password) || extractPasswordFromText(d.notes);
+        if (pwd) {
+          if (d.name) plain[d.name] = pwd;
+          if (d.fileTitle) plain[d.fileTitle] = pwd;
+          if (d.fileUrl) plain[d.fileUrl] = pwd;
+          if (d._id) plain[d._id.toString()] = pwd;
+          const norm = getNormalizedDocName(d.name);
+          if (norm) plain[norm] = pwd;
+        }
+      });
+    });
+
+    if (profile.documentNotes) {
+      const notesPlain = mapToPlainObject(profile.documentNotes);
+      Object.entries(notesPlain).forEach(([k, text]) => {
+        const extracted = extractPasswordFromText(text);
+        if (extracted && !plain[k]) {
+          plain[k] = extracted;
+        }
+      });
+    }
+  }
+
+  return plain;
+};
+
 // Helper to normalize document titles and strip auto-increment suffixes
 const getNormalizedDocName = (rawName) => {
   if (!rawName || typeof rawName !== 'string') return 'Document';
@@ -1882,9 +1974,13 @@ const extractDocuments = (profile) => {
   };
   const getPassword = (name) => {
     if (!name) return '';
-    if (passwordsMap instanceof Map) return passwordsMap.get(name) || '';
-    if (typeof passwordsMap === 'object') return passwordsMap[name] || '';
-    return '';
+    let raw = '';
+    const sName = sanitizeMapKey(name);
+    if (passwordsMap instanceof Map) raw = passwordsMap.get(name) || passwordsMap.get(sName) || '';
+    else if (typeof passwordsMap === 'object') raw = passwordsMap[name] || passwordsMap[sName] || '';
+    if (raw) return decryptPassword(raw);
+    const note = getNote(name);
+    return extractPasswordFromText(note);
   };
 
   if (profile.panCardUrl) {
@@ -2049,6 +2145,10 @@ const extractDocuments = (profile) => {
       if (docs.some(d => d.file === doc.fileUrl)) return;
       const customTitle = getCustomTitle(doc.fileUrl) || (doc._id && getCustomTitle(doc._id.toString())) || doc.fileTitle;
       const effectiveName = customTitle || doc.name || 'Document';
+      let docPwd = doc.password ? decryptPassword(doc.password) : '';
+      if (!docPwd) docPwd = getPassword(effectiveName) || getPassword(doc.name) || (doc.fileUrl ? getPassword(doc.fileUrl) : '');
+      if (!docPwd && doc.notes) docPwd = extractPasswordFromText(doc.notes);
+
       docs.push({
         id: doc._id ? doc._id.toString() : `DOC-CUS-${Math.random().toString(36).substring(7)}`,
         docType: 'customDocument',
@@ -2058,7 +2158,7 @@ const extractDocuments = (profile) => {
         category: doc.category || 'General Document',
         file: doc.fileUrl,
         notes: doc.notes || getNote(effectiveName) || getNote(doc.name),
-        password: doc.password || getPassword(effectiveName) || getPassword(doc.name) || '',
+        password: docPwd || '',
         uploaded: doc.uploadedAt || profile.createdAt,
         status: docStatus
       });
@@ -2072,6 +2172,7 @@ const extractDocuments = (profile) => {
       const legName = `Additional Document ${i+1}`;
       const customTitle = getCustomTitle(url) || getCustomTitle(legName);
       const effectiveName = customTitle || legName;
+      let docPwd = getPassword(effectiveName) || getPassword(legName) || (url ? getPassword(url) : '');
       docs.push({
         id: `DOC-OTH-${profile._id.toString().substring(18)}-${i}`,
         docType: 'otherDocs',
@@ -2081,7 +2182,7 @@ const extractDocuments = (profile) => {
         category: 'Other Documents',
         file: url,
         notes: getNote(effectiveName) || getNote(legName),
-        password: getPassword(effectiveName) || getPassword(legName) || '',
+        password: docPwd || '',
         uploaded: profile.createdAt,
         status: docStatus
       });
@@ -2096,6 +2197,10 @@ const extractDocuments = (profile) => {
           const customTitle = getCustomTitle(doc.fileUrl) || (doc._id && getCustomTitle(doc._id.toString())) || doc.fileTitle;
           const effectiveName = customTitle || doc.name;
           const fDocName = customTitle ? `${customTitle} (${fName})` : `${doc.name} (${fName})`;
+          let docPwd = doc.password ? decryptPassword(doc.password) : '';
+          if (!docPwd) docPwd = getPassword(effectiveName) || getPassword(doc.name) || getPassword(fDocName) || (doc.fileUrl ? getPassword(doc.fileUrl) : '');
+          if (!docPwd && doc.notes) docPwd = extractPasswordFromText(doc.notes);
+
           docs.push({
             id: doc._id ? doc._id.toString() : `DOC-FLD-${Math.random().toString(36).substring(7)}`,
             docType: 'customFolderDoc',
@@ -2105,7 +2210,7 @@ const extractDocuments = (profile) => {
             category: fName,
             file: doc.fileUrl,
             notes: doc.notes || getNote(effectiveName) || getNote(doc.name) || getNote(fDocName),
-            password: doc.password || getPassword(effectiveName) || getPassword(doc.name) || getPassword(fDocName) || '',
+            password: docPwd || '',
             uploaded: doc.uploadedAt || profile.createdAt,
             status: docStatus
           });
@@ -2433,6 +2538,8 @@ exports.getPublicSharedClientDocs = async (req, res) => {
         notes = '';
       }
       const customTitle = getCustomTitle(cd.fileUrl) || (cd._id && getCustomTitle(cd._id.toString())) || cd.fileTitle;
+      let pwd = decryptPassword(cd.password);
+      if (!pwd && cd.notes) pwd = extractPasswordFromText(cd.notes);
       return {
         _id: cd._id,
         name: customTitle || cd.name,
@@ -2441,7 +2548,7 @@ exports.getPublicSharedClientDocs = async (req, res) => {
         docType: cd.docType,
         category: cd.category,
         notes,
-        password: cd.password || '',
+        password: pwd || '',
         uploadedAt: cd.uploadedAt,
         uploadedByName: cd.uploadedByName
       };
@@ -2453,13 +2560,15 @@ exports.getPublicSharedClientDocs = async (req, res) => {
       description: f.description,
       documents: (f.documents || []).map(d => {
         const customTitle = getCustomTitle(d.fileUrl) || (d._id && getCustomTitle(d._id.toString())) || d.fileTitle;
+        let pwd = decryptPassword(d.password);
+        if (!pwd && d.notes) pwd = extractPasswordFromText(d.notes);
         return {
           _id: d._id,
           name: customTitle || d.name,
           fileTitle: customTitle || d.fileTitle || d.name,
           fileUrl: cleanDocUrl(d.fileUrl),
           notes: d.notes,
-          password: d.password || '',
+          password: pwd || '',
           uploadedAt: d.uploadedAt,
           uploadedByName: d.uploadedByName
         };
@@ -2528,7 +2637,7 @@ exports.getPublicSharedClientDocs = async (req, res) => {
         otherDocs: (client.otherDocs || []).map(cleanDocUrl),
         documentOrder: client.documentOrder || [],
         documentNotes: mapToPlainObject(client.documentNotes),
-        documentPasswords: mapToPlainObject(client.documentPasswords),
+        documentPasswords: mapPasswordsToPlainObject(client.documentPasswords, client),
         documentCustomTitles: mapToPlainObject(client.documentCustomTitles),
         selectedDocTokens: sharedDocTokens,
         bankerQueries: (client.bankerQueries || []).map(bq => ({
@@ -2636,14 +2745,18 @@ exports.updateDocumentOrder = async (req, res) => {
 // @access  Private
 exports.updateDocumentNotes = async (req, res) => {
   try {
-    const { docName, notes, password, docId, fileUrl } = req.body;
+    const { docName, groupName, targetType, notes, password, docId, fileUrl } = req.body;
     const client = await ClientProfile.findById(req.params.id);
     if (!client) {
       return res.status(404).json({ success: false, message: 'Client not found' });
     }
 
-    const noteText = (notes || '').trim();
-    const pwdText = (password || '').trim();
+    const noteText = typeof notes === 'string' ? notes.trim() : '';
+    let pwdText = typeof password === 'string' ? password.trim() : '';
+    if (!pwdText && noteText) {
+      pwdText = extractPasswordFromText(noteText);
+    }
+    const encPwd = pwdText ? encryptPassword(pwdText) : '';
 
     if (!client.documentNotes) {
       client.documentNotes = new Map();
@@ -2652,19 +2765,47 @@ exports.updateDocumentNotes = async (req, res) => {
       client.documentPasswords = new Map();
     }
 
-    if (docName) {
-      client.documentNotes.set(docName.trim(), noteText);
-      client.documentPasswords.set(docName.trim(), pwdText);
+    const trimmedDocName = docName ? docName.trim() : '';
+    const trimmedGroupName = groupName ? groupName.trim() : '';
+    const trimmedUrl = fileUrl ? fileUrl.trim() : '';
+    const docIdStr = docId ? docId.toString() : '';
+
+    if (trimmedDocName) {
+      client.documentNotes.set(trimmedDocName, noteText);
+      if (encPwd) client.documentPasswords.set(trimmedDocName, encPwd);
+      else if (password === '') client.documentPasswords.delete(trimmedDocName);
+    }
+    if (trimmedGroupName && trimmedGroupName !== trimmedDocName && targetType === 'group') {
+      client.documentNotes.set(trimmedGroupName, noteText);
+      if (encPwd) client.documentPasswords.set(trimmedGroupName, encPwd);
+      else if (password === '') client.documentPasswords.delete(trimmedGroupName);
+    }
+    if (trimmedUrl) {
+      client.documentNotes.set(trimmedUrl, noteText);
+      if (encPwd) client.documentPasswords.set(trimmedUrl, encPwd);
+      else if (password === '') client.documentPasswords.delete(trimmedUrl);
+    }
+    if (docIdStr) {
+      client.documentNotes.set(docIdStr, noteText);
+      if (encPwd) client.documentPasswords.set(docIdStr, encPwd);
+      else if (password === '') client.documentPasswords.delete(docIdStr);
     }
 
     // Update in customDocuments if found
     if (client.customDocuments && client.customDocuments.length > 0) {
       client.customDocuments.forEach(cd => {
-        if ((docId && cd._id?.toString() === docId.toString()) || 
-            (docName && cd.name?.trim() === docName.trim()) ||
-            (fileUrl && cd.fileUrl === fileUrl)) {
+        const matchesDocId = docIdStr && cd._id?.toString() === docIdStr;
+        const matchesUrl = trimmedUrl && cd.fileUrl === trimmedUrl;
+        const matchesName = trimmedDocName && cd.name?.trim() === trimmedDocName;
+        const matchesCategory = targetType === 'group' && (
+          (trimmedDocName && cd.category?.trim() === trimmedDocName) ||
+          (trimmedGroupName && cd.category?.trim() === trimmedGroupName)
+        );
+
+        if (matchesDocId || matchesUrl || matchesName || matchesCategory) {
           cd.notes = noteText;
-          cd.password = pwdText;
+          if (encPwd) cd.password = encPwd;
+          else if (password === '') cd.password = '';
         }
       });
     }
@@ -2672,12 +2813,24 @@ exports.updateDocumentNotes = async (req, res) => {
     // Update in customFolders if found
     if (client.customFolders && client.customFolders.length > 0) {
       client.customFolders.forEach(f => {
+        const matchesFolder = targetType === 'group' && (
+          (trimmedDocName && (f.folderName?.trim() === trimmedDocName || f.name?.trim() === trimmedDocName)) ||
+          (trimmedGroupName && (f.folderName?.trim() === trimmedGroupName || f.name?.trim() === trimmedGroupName))
+        );
+
         (f.documents || []).forEach(fDoc => {
-          if ((docId && fDoc._id?.toString() === docId.toString()) || 
-              (docName && fDoc.name?.trim() === docName.trim()) ||
-              (fileUrl && fDoc.fileUrl === fileUrl)) {
+          const matchesDocId = docIdStr && fDoc._id?.toString() === docIdStr;
+          const matchesUrl = trimmedUrl && fDoc.fileUrl === trimmedUrl;
+          const matchesName = trimmedDocName && fDoc.name?.trim() === trimmedDocName;
+          const matchesDocCategory = targetType === 'group' && (
+            (trimmedDocName && fDoc.category?.trim() === trimmedDocName) ||
+            (trimmedGroupName && fDoc.category?.trim() === trimmedGroupName)
+          );
+
+          if (matchesDocId || matchesUrl || matchesName || matchesDocCategory || matchesFolder) {
             fDoc.notes = noteText;
-            fDoc.password = pwdText;
+            if (encPwd) fDoc.password = encPwd;
+            else if (password === '') fDoc.password = '';
           }
         });
       });
