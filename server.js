@@ -65,6 +65,7 @@ const paymentRoutes = require('./routes/paymentRoutes');
 const repositoryRoutes = require('./routes/repositoryRoutes');
 const formRoutes = require('./routes/formRoutes');
 const caseStudyRoutes = require('./routes/caseStudyRoutes');
+const smartClientRoutes = require('./routes/smartClientRoutes');
 
 // Use Routes
 app.use('/api/cibil', cibilRoutes);
@@ -74,6 +75,7 @@ app.use('/api/payments', paymentRoutes);
 app.use('/api/repository', repositoryRoutes);
 app.use('/api/forms', formRoutes);
 app.use('/api/case-studies', caseStudyRoutes);
+app.use('/api/smart-clients', smartClientRoutes);
 app.use('/api/cibil-reports', cibilReportRoutes);
 app.use('/api/applications', applicationRoutes);
 app.use('/api/enquiries', enquiryRoutes);
