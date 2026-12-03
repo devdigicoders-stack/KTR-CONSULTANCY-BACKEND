@@ -292,18 +292,36 @@ Analyze the attached document and identify:
 Respond ONLY with valid JSON:
 {"aiTitle": "...", "detectedCategory": "...", "detectedSubInfo": "..."}`;
 
-        const resp = await axios.post(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-          {
-            contents: [{
-              parts: [
-                { text: prompt },
-                { inlineData: { mimeType: resolvedMime, data: base64Data } }
-              ]
-            }]
-          },
-          { timeout: 25000 }
-        );
+        const payload = {
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: resolvedMime, data: base64Data } }
+            ]
+          }]
+        };
+
+        const isVertexExpressKey = apiKey.startsWith('AQ.');
+        const endpoints = isVertexExpressKey
+          ? [
+              `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+              `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`
+            ]
+          : [
+              `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+              `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${apiKey}`
+            ];
+
+        let resp = null;
+        for (const url of endpoints) {
+          try {
+            resp = await axios.post(url, payload, { timeout: 25000 });
+            if (resp?.data?.candidates?.[0]) break;
+          } catch (endpointErr) {
+            console.warn('Gemini endpoint attempt failed:', endpointErr.response?.status || endpointErr.message);
+          }
+        }
 
         const rawText = resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
         const jsonMatch = rawText.match(/\{[\s\S]*\}/);
