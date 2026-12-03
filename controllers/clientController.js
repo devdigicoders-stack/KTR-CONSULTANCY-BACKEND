@@ -783,12 +783,13 @@ exports.softDeleteDocument = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Client not found' });
     }
 
-    const { docType, fileUrl, docName, reason, docId } = req.body;
-    if (!fileUrl && !docId) {
+    const { docType, fileUrl, docName, reason, docId, deleteGroup } = req.body;
+    if (!fileUrl && !docId && !deleteGroup) {
       return res.status(400).json({ success: false, message: 'fileUrl or docId is required' });
     }
 
     const displayName = docName || 'Document';
+    const trimmedDocName = (docName || '').trim();
 
     // Save to deletedDocuments backup
     client.deletedDocuments.push({
@@ -801,30 +802,60 @@ exports.softDeleteDocument = async (req, res) => {
       reason: reason || 'Deleted by staff/admin'
     });
 
+    const matchesEntry = (d) => {
+      if (docId && d._id && d._id.toString() === docId.toString()) return true;
+      if (fileUrl && d.fileUrl === fileUrl) return true;
+      if (deleteGroup && trimmedDocName) {
+        const dName = (d.name || '').trim();
+        const dCat = (d.category || '').trim();
+        if (dName === trimmedDocName || dCat === trimmedDocName) return true;
+      }
+      return false;
+    };
+
     // Remove from customDocuments if present
     if (client.customDocuments && client.customDocuments.length > 0) {
-      if (docId) {
-        client.customDocuments = client.customDocuments.filter(d => d._id.toString() !== docId.toString());
-      } else if (fileUrl) {
-        client.customDocuments = client.customDocuments.filter(d => d.fileUrl !== fileUrl);
-      }
+      client.customDocuments = client.customDocuments.filter(d => {
+        if (deleteGroup) return !matchesEntry(d);
+        if (docId) return !(d._id && d._id.toString() === docId.toString());
+        if (fileUrl) return d.fileUrl !== fileUrl;
+        return true;
+      });
+      client.markModified('customDocuments');
     }
 
-    // Remove from active document fields
-    if (docType && docType !== 'otherDocs' && client[docType] === fileUrl) {
+    // Remove from customFolders if present
+    if (client.customFolders && client.customFolders.length > 0) {
+      client.customFolders.forEach(folder => {
+        if (folder.documents && folder.documents.length > 0) {
+          folder.documents = folder.documents.filter(d => {
+            if (deleteGroup) return !matchesEntry(d);
+            if (docId) return !(d._id && d._id.toString() === docId.toString());
+            if (fileUrl) return d.fileUrl !== fileUrl;
+            return true;
+          });
+        }
+      });
+      client.markModified('customFolders');
+    }
+
+    // Remove from otherDocs if present
+    if (client.otherDocs && client.otherDocs.length > 0 && fileUrl) {
+      client.otherDocs = client.otherDocs.filter(url => url !== fileUrl);
+    }
+
+    // Remove from active standard document fields
+    const standardFields = ['photoUrl', 'panCardUrl', 'idProofUrl', 'addressProofUrl', 'aadhaarUrl', 'salarySlipUrl', 'itrUrl', 'form16Url', 'bankStatementUrl', 'propertyDocUrl', 'otherDocUrl'];
+    if (docType && docType !== 'otherDocs' && !standardFields.includes(docType) && fileUrl && client[docType] === fileUrl) {
       client[docType] = null;
-      // Auto-promote next remaining file for this docType if available
       const remainingForDocType = (client.customDocuments || []).filter(
         d => (d.docType === docType || d.category === docType) && d.fileUrl !== fileUrl
       );
       if (remainingForDocType.length > 0) {
         client[docType] = remainingForDocType[0].fileUrl;
       }
-    } else if (docType === 'otherDocs' || (client.otherDocs && client.otherDocs.includes(fileUrl))) {
-      client.otherDocs = client.otherDocs.filter(url => url !== fileUrl);
-    } else {
-      // Search standard doc fields to clear match
-      const standardFields = ['photoUrl', 'panCardUrl', 'idProofUrl', 'addressProofUrl', 'aadhaarUrl', 'salarySlipUrl', 'itrUrl', 'form16Url', 'bankStatementUrl', 'propertyDocUrl', 'otherDocUrl'];
+    }
+    if (fileUrl) {
       standardFields.forEach(field => {
         if (client[field] === fileUrl) {
           client[field] = null;

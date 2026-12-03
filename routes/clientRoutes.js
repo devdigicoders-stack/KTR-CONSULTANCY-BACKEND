@@ -55,10 +55,11 @@ const storage = multer.diskStorage({
     cb(null, dir);
   },
   filename: function (req, file, cb) {
-    // Keep original extension
+    // Keep original extension and ensure uniqueness even when multiple files upload in the same millisecond
     const ext = path.extname(file.originalname);
     const uId = req.adminId || req.user?._id || 'admin';
-    cb(null, `${uId}-${file.fieldname}-${Date.now()}${ext}`);
+    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+    cb(null, `${uId}-${file.fieldname}-${uniqueSuffix}${ext}`);
   }
 });
 
