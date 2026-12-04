@@ -10,7 +10,7 @@ const shareLinkSchema = new mongoose.Schema({
   },
   linkType: {
     type: String,
-    enum: ['client', 'repository', 'caseStudy'],
+    enum: ['client', 'repository', 'caseStudy', 'smartClient'],
     default: 'client'
   },
   clientId: {
@@ -26,6 +26,10 @@ const shareLinkSchema = new mongoose.Schema({
   caseStudyId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'CaseStudy'
+  },
+  smartClientId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'SmartClientFolder'
   },
   title: {
     type: String,

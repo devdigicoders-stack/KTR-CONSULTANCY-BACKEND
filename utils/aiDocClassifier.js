@@ -1,5 +1,6 @@
 const fs = require('fs');
 const axios = require('axios');
+const AiRenameMemory = require('../models/AiRenameMemory');
 
 /**
  * Extracts first-name prefix from clientName (e.g. "Harshit Khare" -> "Harshit")
@@ -264,30 +265,151 @@ const ruleBasedClassify = ({ clientName, originalName, extractedText }) => {
   };
 };
 
+const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'from', 'page', 'date', 'name', 'number', 'pdf', 'jpg', 'png', 'scan', 'img', 'doc', 'document', 'file', 'copy']);
+
+const extractKeywords = (originalName, extractedText) => {
+  const raw = `${originalName || ''} ${extractedText || ''}`
+    .toLowerCase()
+    .replace(/\.[^/.]+$/, '')
+    .replace(/[^a-z0-9\s]/g, ' ');
+  const tokens = raw.split(/\s+/).filter(t => t.length >= 3 && !STOP_WORDS.has(t) && !/^\d+$/.test(t));
+  return Array.from(new Set(tokens)).slice(0, 18);
+};
+
+/**
+ * Saves staff rename correction to AiRenameMemory so future uploads learn from it.
+ */
+exports.learnFromStaffRename = async ({ clientName, originalName, extractedText, correctedTitle, updatedByName }) => {
+  try {
+    const cleanTitle = (correctedTitle || '').trim();
+    if (!cleanTitle) return;
+
+    const firstName = getFirstName(clientName);
+    let titleTemplate = cleanTitle;
+    if (firstName && firstName.length >= 2) {
+      const re = new RegExp(`\\b${firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      if (re.test(cleanTitle)) {
+        titleTemplate = cleanTitle.replace(re, '{CLIENT}');
+      } else {
+        titleTemplate = `{CLIENT} ${cleanTitle}`;
+      }
+    }
+
+    const origLower = (originalName || '').toLowerCase().trim();
+    const keywords = extractKeywords(originalName, extractedText);
+
+    // Infer category from corrected title
+    let correctedCategory = 'Document';
+    if (/pan/i.test(cleanTitle)) correctedCategory = 'PAN Card';
+    else if (/aadhaa?r/i.test(cleanTitle)) correctedCategory = 'Aadhaar Card';
+    else if (/itr/i.test(cleanTitle)) correctedCategory = 'ITR';
+    else if (/comp/i.test(cleanTitle)) correctedCategory = 'Computation';
+    else if (/bank|statement|stmt/i.test(cleanTitle)) correctedCategory = 'Bank Statement';
+    else if (/sanction/i.test(cleanTitle)) correctedCategory = 'Sanction Letter';
+    else if (/salary|slip/i.test(cleanTitle)) correctedCategory = 'Salary Slip';
+    else if (/form\s*16/i.test(cleanTitle)) correctedCategory = 'Form 16';
+    else if (/gst/i.test(cleanTitle)) correctedCategory = 'GST';
+    else if (/property|deed|registry|map/i.test(cleanTitle)) correctedCategory = 'Property Document';
+    else if (/cibil/i.test(cleanTitle)) correctedCategory = 'CIBIL Report';
+    else if (/photo|pic/i.test(cleanTitle)) correctedCategory = 'Photograph';
+
+    const existing = origLower
+      ? await AiRenameMemory.findOne({ originalNameLower: origLower })
+      : null;
+
+    if (existing) {
+      existing.titleTemplate = titleTemplate;
+      existing.correctedCategory = correctedCategory;
+      existing.keywords = Array.from(new Set([...(existing.keywords || []), ...keywords])).slice(0, 25);
+      existing.usageCount = (existing.usageCount || 1) + 1;
+      existing.updatedByName = updatedByName || 'Staff';
+      await existing.save();
+    } else {
+      await AiRenameMemory.create({
+        originalNameLower: origLower,
+        keywords,
+        correctedCategory,
+        titleTemplate,
+        usageCount: 1,
+        updatedByName: updatedByName || 'Staff'
+      });
+    }
+  } catch (err) {
+    console.warn('AI learnFromStaffRename error:', err.message);
+  }
+};
+
 /**
  * Optional Gemini Vision / Multimodal AI classification when GEMINI_API_KEY is configured in .env.
- * Falls back gracefully to ruleBasedClassify when no API key is present or on error.
+ * Incorporates staff-learned AiRenameMemory and falls back gracefully to ruleBasedClassify.
  */
 exports.classifyDocumentWithAI = async ({ clientName, originalName, extractedText, filePath, mimeType }) => {
   const firstName = getFirstName(clientName);
   const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  const origLower = (originalName || '').toLowerCase().trim();
+  const docKeywords = extractKeywords(originalName, extractedText);
 
+  // 1. Check staff-learned AiRenameMemory first
+  let learnedExamples = [];
+  try {
+    learnedExamples = await AiRenameMemory.find().sort({ usageCount: -1, updatedAt: -1 }).limit(15);
+    const exactMatch = learnedExamples.find(m => m.originalNameLower && m.originalNameLower === origLower);
+    if (exactMatch) {
+      return {
+        aiTitle: exactMatch.titleTemplate.replace(/\{CLIENT\}/g, firstName),
+        detectedCategory: exactMatch.correctedCategory || 'Document',
+        detectedSubInfo: 'Learned from Staff',
+        confidence: 'high'
+      };
+    }
+
+    // Keyword overlap match (>= 3 matching meaningful keywords)
+    let bestMem = null;
+    let bestScore = 0;
+    for (const mem of learnedExamples) {
+      if (!mem.keywords || mem.keywords.length === 0) continue;
+      const overlap = mem.keywords.filter(k => docKeywords.includes(k)).length;
+      if (overlap >= 3 && overlap > bestScore) {
+        bestScore = overlap;
+        bestMem = mem;
+      }
+    }
+    if (bestMem) {
+      const yearTag = extractYearTag(`${extractedText || ''} ${originalName || ''}`);
+      let title = bestMem.titleTemplate.replace(/\{CLIENT\}/g, firstName);
+      if (yearTag && !/AY\s*\d{2}-\d{2}|FY\s*\d{2}-\d{2}/i.test(title) && /itr|comp|form\s*16|balance/i.test(title)) {
+        title = `${title} ${yearTag}`;
+      }
+      return {
+        aiTitle: title,
+        detectedCategory: bestMem.correctedCategory || 'Document',
+        detectedSubInfo: 'Learned from Staff',
+        confidence: 'high'
+      };
+    }
+  } catch (memErr) {
+    console.warn('AiRenameMemory lookup skipped:', memErr.message);
+  }
+
+  // 2. Gemini Multimodal Vision AI (with learned examples in prompt)
   if (apiKey && filePath && fs.existsSync(filePath)) {
     try {
       const stats = fs.statSync(filePath);
-      // Only send files <= 10MB directly to Gemini inlineData
       if (stats.size <= 10 * 1024 * 1024) {
         const base64Data = fs.readFileSync(filePath).toString('base64');
         const resolvedMime = mimeType || (originalName?.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
+        const examplesBlock = learnedExamples.length > 0
+          ? `\nStaff preferred naming examples:\n${learnedExamples.slice(0, 8).map(e => `- "${e.originalNameLower || e.correctedCategory}" -> "${e.titleTemplate.replace(/\{CLIENT\}/g, firstName)}"`).join('\n')}`
+          : '';
 
         const prompt = `You are a financial/loan document classifier for an Indian loan consultancy.
 Client Name: "${clientName}" (First Name: "${firstName}")
-Original Filename: "${originalName}"
+Original Filename: "${originalName}"${examplesBlock}
 Analyze the attached document and identify:
-1. Exact document type (e.g., PAN, Aadhaar, ITR, Computation, Bank Statement, Salary Slip, Form 16, Property Registry, Sanction Letter, GST, Balance Sheet, CIBIL Report, Photo, Rent Agreement, Electricity Bill).
+1. Exact document type (use "Aadhaar Card" for Aadhaar front/back/full, "PAN Card" for PAN, "ITR", "Computation", "Bank Statement", "Salary Slip", "Form 16", "Property Document", "Sanction Letter", "GST", "Balance Sheet", "CIBIL Report", "Photograph", "Rent Agreement", "Utility Bill").
 2. Assessment/Financial Year if applicable (format like "AY 25-26" or "FY 24-25").
 3. Bank name if applicable (e.g. HDFC, ICICI, SBI, PNB).
-4. Produce a short clean title starting with "${firstName}", e.g. "${firstName} PAN", "${firstName} ITR AY 25-26", "${firstName} HDFC Bank Statement".
+4. Produce a short clean title starting with "${firstName}", e.g. "${firstName} PAN", "${firstName} Aadhaar", "${firstName} ITR AY 25-26", "${firstName} HDFC Bank Statement".
 
 Respond ONLY with valid JSON:
 {"aiTitle": "...", "detectedCategory": "...", "detectedSubInfo": "..."}`;

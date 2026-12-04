@@ -38,6 +38,10 @@ const smartDocumentSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  extractedTextSnippet: {
+    type: String,
+    default: ''
+  },
   uploadedBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Admin'

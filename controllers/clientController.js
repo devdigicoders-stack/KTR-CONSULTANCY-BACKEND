@@ -2502,6 +2502,57 @@ exports.getPublicSharedClientDocs = async (req, res) => {
           });
         }
 
+        if (shareLink.linkType === 'smartClient' && shareLink.smartClientId) {
+          const SmartClientFolder = require('../models/SmartClientFolder');
+          const folder = await SmartClientFolder.findById(shareLink.smartClientId);
+          if (!folder) {
+            return res.status(404).json({ success: false, message: 'Shared documents not found.' });
+          }
+
+          const selectedTokens = shareLink.documents || [];
+          const filteredDocs = selectedTokens.length > 0
+            ? (folder.documents || []).filter(d =>
+                selectedTokens.includes(d._id.toString()) || selectedTokens.includes(d.aiTitle)
+              )
+            : (folder.documents || []);
+
+          const customDocs = filteredDocs.map(d => ({
+            _id: d._id,
+            name: d.aiTitle,
+            fileTitle: d.aiTitle,
+            fileUrl: d.fileUrl,
+            docType: d.fileType || 'document',
+            category: d.aiTitle,
+            notes: d.notes || '',
+            uploadedAt: d.uploadedAt,
+            uploadedByName: d.uploadedByName
+          }));
+
+          return res.json({
+            success: true,
+            data: {
+              _id: folder._id,
+              fullName: folder.clientName,
+              dob: folder.dob,
+              mobile: folder.mobile,
+              caseType: folder.caseType || 'Financial / Legal Documentation',
+              loanType: folder.caseType || 'Loan',
+              loanAmount: folder.caseAmount || 0,
+              applicationId: `AI-${folder._id.toString().substring(18).toUpperCase()}`,
+              customDocuments: customDocs,
+              customFolders: [],
+              documentsList: [],
+              otherDocs: [],
+              documentOrder: [],
+              documentNotes: {},
+              documentPasswords: {},
+              documentCustomTitles: {},
+              selectedDocTokens: null,
+              bankerQueries: []
+            }
+          });
+        }
+
         client = await ClientProfile.findById(shareLink.clientId);
         sharedDocTokens = shareLink.documents || [];
       }

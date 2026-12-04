@@ -11,7 +11,8 @@ const {
   uploadToSmartClientFolder,
   updateSmartClientDocument,
   deleteSmartClientDocument,
-  deleteSmartClientFolder
+  deleteSmartClientFolder,
+  createSmartClientShareLink
 } = require('../controllers/smartClientController');
 
 const storage = multer.diskStorage({
@@ -44,6 +45,7 @@ router.route('/:id')
   .delete(protect, deleteSmartClientFolder);
 
 router.post('/:id/upload', protect, upload.array('files', 200), uploadToSmartClientFolder);
+router.post('/:id/share-link', protect, createSmartClientShareLink);
 
 router.route('/:id/documents/:docId')
   .put(protect, updateSmartClientDocument)
