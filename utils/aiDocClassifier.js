@@ -265,7 +265,14 @@ const ruleBasedClassify = ({ clientName, originalName, extractedText }) => {
   };
 };
 
-const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'from', 'page', 'date', 'name', 'number', 'pdf', 'jpg', 'png', 'scan', 'img', 'doc', 'document', 'file', 'copy']);
+const STOP_WORDS = new Set(['the', 'and', 'for', 'with', 'this', 'that', 'from', 'page', 'date', 'name', 'number', 'pdf', 'jpg', 'jpeg', 'png', 'scan', 'img', 'doc', 'document', 'file', 'copy', 'photo', 'pic', 'whatsapp', 'image', 'screenshot', 'cam']);
+
+const isGenericCameraFilename = (name) => {
+  const lower = (name || '').toLowerCase().trim();
+  if (!lower) return true;
+  return /^(img|dsc|pxl|vid|screenshot|whatsapp\s*image|photo|image|scan|cam|doc|document|file)[\s_-]*\d*/i.test(lower) ||
+    /\b(img|dsc|screenshot|whatsapp)\b/i.test(lower);
+};
 
 const extractKeywords = (originalName, extractedText) => {
   const raw = `${originalName || ''} ${extractedText || ''}`
@@ -296,6 +303,10 @@ exports.learnFromStaffRename = async ({ clientName, originalName, extractedText,
     }
 
     const origLower = (originalName || '').toLowerCase().trim();
+    if (isGenericCameraFilename(origLower) && !(extractedText || '').trim()) {
+      // Do not pollute AiRenameMemory with generic camera names (IMG_..., WhatsApp Image...)
+      return;
+    }
     const keywords = extractKeywords(originalName, extractedText);
 
     // Infer category from corrected title
@@ -349,43 +360,46 @@ exports.classifyDocumentWithAI = async ({ clientName, originalName, extractedTex
   const origLower = (originalName || '').toLowerCase().trim();
   const docKeywords = extractKeywords(originalName, extractedText);
 
-  // 1. Check staff-learned AiRenameMemory first
+  // 1. Check staff-learned AiRenameMemory (skip for images or generic camera filenames so Vision AI inspects the actual photo)
+  const isImageInput = Boolean(mimeType && mimeType.startsWith('image/')) || /\.(jpe?g|png|webp|bmp|gif|avif|jfif)$/i.test(origLower);
   let learnedExamples = [];
   try {
     learnedExamples = await AiRenameMemory.find().sort({ usageCount: -1, updatedAt: -1 }).limit(15);
-    const exactMatch = learnedExamples.find(m => m.originalNameLower && m.originalNameLower === origLower);
-    if (exactMatch) {
-      return {
-        aiTitle: exactMatch.titleTemplate.replace(/\{CLIENT\}/g, firstName),
-        detectedCategory: exactMatch.correctedCategory || 'Document',
-        detectedSubInfo: 'Learned from Staff',
-        confidence: 'high'
-      };
-    }
+    if (!isImageInput && !isGenericCameraFilename(origLower)) {
+      const exactMatch = learnedExamples.find(m => m.originalNameLower && m.originalNameLower === origLower);
+      if (exactMatch) {
+        return {
+          aiTitle: exactMatch.titleTemplate.replace(/\{CLIENT\}/g, firstName),
+          detectedCategory: exactMatch.correctedCategory || 'Document',
+          detectedSubInfo: 'Learned from Staff',
+          confidence: 'high'
+        };
+      }
 
-    // Keyword overlap match (>= 3 matching meaningful keywords)
-    let bestMem = null;
-    let bestScore = 0;
-    for (const mem of learnedExamples) {
-      if (!mem.keywords || mem.keywords.length === 0) continue;
-      const overlap = mem.keywords.filter(k => docKeywords.includes(k)).length;
-      if (overlap >= 3 && overlap > bestScore) {
-        bestScore = overlap;
-        bestMem = mem;
+      // Keyword overlap match (>= 3 matching meaningful keywords)
+      let bestMem = null;
+      let bestScore = 0;
+      for (const mem of learnedExamples) {
+        if (!mem.keywords || mem.keywords.length === 0) continue;
+        const overlap = mem.keywords.filter(k => docKeywords.includes(k)).length;
+        if (overlap >= 3 && overlap > bestScore) {
+          bestScore = overlap;
+          bestMem = mem;
+        }
       }
-    }
-    if (bestMem) {
-      const yearTag = extractYearTag(`${extractedText || ''} ${originalName || ''}`);
-      let title = bestMem.titleTemplate.replace(/\{CLIENT\}/g, firstName);
-      if (yearTag && !/AY\s*\d{2}-\d{2}|FY\s*\d{2}-\d{2}/i.test(title) && /itr|comp|form\s*16|balance/i.test(title)) {
-        title = `${title} ${yearTag}`;
+      if (bestMem) {
+        const yearTag = extractYearTag(`${extractedText || ''} ${originalName || ''}`);
+        let title = bestMem.titleTemplate.replace(/\{CLIENT\}/g, firstName);
+        if (yearTag && !/AY\s*\d{2}-\d{2}|FY\s*\d{2}-\d{2}/i.test(title) && /itr|comp|form\s*16|balance/i.test(title)) {
+          title = `${title} ${yearTag}`;
+        }
+        return {
+          aiTitle: title,
+          detectedCategory: bestMem.correctedCategory || 'Document',
+          detectedSubInfo: 'Learned from Staff',
+          confidence: 'high'
+        };
       }
-      return {
-        aiTitle: title,
-        detectedCategory: bestMem.correctedCategory || 'Document',
-        detectedSubInfo: 'Learned from Staff',
-        confidence: 'high'
-      };
     }
   } catch (memErr) {
     console.warn('AiRenameMemory lookup skipped:', memErr.message);
@@ -410,9 +424,10 @@ Analyze the attached document and identify:
 2. Assessment/Financial Year if applicable (format like "AY 25-26" or "FY 24-25").
 3. Bank name if applicable (e.g. HDFC, ICICI, SBI, PNB).
 4. Produce a short clean title starting with "${firstName}", e.g. "${firstName} PAN", "${firstName} Aadhaar", "${firstName} ITR AY 25-26", "${firstName} HDFC Bank Statement".
+5. Check readability: Is the text/numbers/details on this document clearly readable? Set "isReadable": true or false (set false ONLY if heavily blurred, too dark, cut off, or unreadable).
 
 Respond ONLY with valid JSON:
-{"aiTitle": "...", "detectedCategory": "...", "detectedSubInfo": "..."}`;
+{"aiTitle": "...", "detectedCategory": "...", "detectedSubInfo": "...", "isReadable": true}`;
 
         const payload = {
           contents: [{
@@ -445,16 +460,19 @@ Respond ONLY with valid JSON:
           }
         }
 
-        const rawText = resp.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        const rawText = resp?.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
         const jsonMatch = rawText.match(/\{[\s\S]*\}/);
         if (jsonMatch) {
           const parsed = JSON.parse(jsonMatch[0]);
           if (parsed.aiTitle) {
+            const readable = parsed.isReadable !== false;
             return {
               aiTitle: parsed.aiTitle.trim(),
               detectedCategory: (parsed.detectedCategory || 'Document').trim(),
               detectedSubInfo: (parsed.detectedSubInfo || 'Gemini Vision AI').trim(),
-              confidence: 'high'
+              confidence: 'high',
+              isReadable: readable,
+              readabilityWarning: readable ? '' : 'Document uploaded, but it is not clearly readable. Please upload a clearer image.'
             };
           }
         }
@@ -465,4 +483,177 @@ Respond ONLY with valid JSON:
   }
 
   return ruleBasedClassify({ clientName, originalName, extractedText });
+};
+
+/**
+ * Smart AI Document Assistant: answers financial/banking/salary/ITR questions across folder documents
+ * and parses natural-language commands (like merging or renaming documents).
+ */
+exports.runSmartAiAssistant = async ({ folder, prompt, selectedDocIds = [], uploadsDir }) => {
+  const path = require('path');
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  const docs = folder?.documents || [];
+  const cleanPrompt = (prompt || '').trim();
+
+  // Helper: local regex fallback for "merge #1 and #2" or "merge 1, 2"
+  const parseLocalMergeCommand = () => {
+    if (!/\bmerge\b|\bcombine\b/i.test(cleanPrompt)) return null;
+    const nums = [...cleanPrompt.matchAll(/#?(\d+)/g)].map(m => parseInt(m[1], 10)).filter(n => n >= 1 && n <= docs.length);
+    const uniqueIndices = Array.from(new Set(nums));
+    if (uniqueIndices.length >= 2) {
+      return {
+        type: 'merge',
+        docIds: uniqueIndices.map(n => docs[n - 1]._id.toString()),
+        newTitle: `${getFirstName(folder.clientName)} Merged Document`
+      };
+    }
+    if (selectedDocIds.length >= 2) {
+      return {
+        type: 'merge',
+        docIds: selectedDocIds,
+        newTitle: `${getFirstName(folder.clientName)} Merged Document`
+      };
+    }
+    return null;
+  };
+
+  if (!apiKey) {
+    const localAction = parseLocalMergeCommand();
+    if (localAction) {
+      return {
+        reply: `Merging ${localAction.docIds.length} selected documents into "${localAction.newTitle}"...`,
+        action: localAction
+      };
+    }
+    return {
+      reply: 'Gemini API key is not configured on the server yet. Please add GEMINI_API_KEY to backend/.env to analyze bank statements, salary slips, and ITRs.',
+      action: { type: 'none' }
+    };
+  }
+
+  // Pick target documents to attach (up to 4 files, <= 12MB total)
+  let targetDocs = selectedDocIds.length > 0
+    ? docs.filter(d => selectedDocIds.includes(d._id.toString()))
+    : [...docs];
+
+  if (selectedDocIds.length === 0 && targetDocs.length > 4) {
+    const q = cleanPrompt.toLowerCase();
+    const scored = targetDocs.map(d => {
+      let score = 0;
+      const hay = `${d.aiTitle} ${d.detectedCategory} ${d.originalName}`.toLowerCase();
+      if (/bank|balance|emi|deduction|bounce|ecs|nach|statement/.test(q) && /bank|statement/.test(hay)) score += 10;
+      if (/salary|gross|net|pay|slip|form\s*16/.test(q) && /salary|slip|form\s*16|bank/.test(hay)) score += 10;
+      if (/itr|tax|computation|income|ay|fy/.test(q) && /itr|comp|balance|gst/.test(hay)) score += 10;
+      if (/pan|aadhaar|kyc|dob/.test(q) && /pan|aadhaa?r/.test(hay)) score += 10;
+      return { d, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    targetDocs = scored.slice(0, 4).map(s => s.d);
+  }
+
+  const parts = [];
+  const docCatalog = docs.map((d, idx) =>
+    `#${idx + 1} [ID: ${d._id}] Title: "${d.aiTitle}" | Category: ${d.detectedCategory} | FileType: ${d.fileType}`
+  ).join('\n');
+
+  const systemText = `You are an expert Indian Loan Underwriting & Financial Document AI Assistant for KTR Consultants.
+Client: ${folder.clientName} | Mobile: ${folder.mobile || 'N/A'} | DOB: ${folder.dob || 'N/A'} | Case Type: ${folder.caseType || 'N/A'} | Amount: ₹${folder.caseAmount || 0}
+
+Documents in this client's folder:
+${docCatalog || '(No documents)'}
+
+User Request: "${cleanPrompt}"
+
+Instructions:
+1. If the user asks a question (e.g. average bank balance, last 6 months gross/net salary, regular EMI/ECS deductions, cheque bounces, ITR income summary, KYC details):
+   - Carefully read the attached PDF/Image documents and extract exact figures, dates, month-by-month tables, and calculations.
+   - Show clear bullet points / numbers in INR (₹) and mention if any month/page is missing.
+2. If the user gives a command to MERGE documents (e.g. "merge #1 and #2", "combine ITR and Computation"):
+   - Return action.type = "merge", action.docIds = [exact IDs from the list above], and action.newTitle = a clean title starting with "${getFirstName(folder.clientName)}".
+3. Otherwise set action.type = "none".
+
+Respond ONLY with valid JSON:
+{
+  "reply": "Detailed, clear markdown-friendly answer here...",
+  "action": {
+    "type": "none" | "merge",
+    "docIds": [],
+    "newTitle": ""
+  }
+}`;
+
+  parts.push({ text: systemText });
+
+  let totalBytes = 0;
+  for (const d of targetDocs) {
+    const filePath = path.join(uploadsDir, path.basename(d.fileUrl || ''));
+    if (fs.existsSync(filePath)) {
+      const st = fs.statSync(filePath);
+      if (st.size <= 10 * 1024 * 1024 && totalBytes + st.size <= 15 * 1024 * 1024) {
+        totalBytes += st.size;
+        const mime = d.fileType === 'pdf' ? 'application/pdf' : 'image/jpeg';
+        parts.push({
+          text: `\n--- Attached Document: "${d.aiTitle}" (ID: ${d._id}) ---`
+        });
+        parts.push({
+          inlineData: {
+            mimeType: mime,
+            data: fs.readFileSync(filePath).toString('base64')
+          }
+        });
+      }
+    }
+  }
+
+  const payload = { contents: [{ role: 'user', parts }] };
+  const isVertexExpressKey = apiKey.startsWith('AQ.');
+  const endpoints = isVertexExpressKey
+    ? [
+        `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`
+      ]
+    : [
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
+        `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${apiKey}`
+      ];
+
+  let resp = null;
+  for (const url of endpoints) {
+    try {
+      resp = await axios.post(url, payload, { timeout: 60000 });
+      if (resp?.data?.candidates?.[0]) break;
+    } catch (endpointErr) {
+      console.warn('Gemini AI Assistant endpoint failed:', endpointErr.response?.status || endpointErr.message);
+    }
+  }
+
+  const rawText = resp?.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+  if (!rawText) {
+    const localAction = parseLocalMergeCommand();
+    if (localAction) {
+      return {
+        reply: `Merging ${localAction.docIds.length} documents into "${localAction.newTitle}"...`,
+        action: localAction
+      };
+    }
+    throw new Error('AI did not return a response. Please try selecting specific document(s) and asking again.');
+  }
+
+  const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+  if (jsonMatch) {
+    try {
+      const parsed = JSON.parse(jsonMatch[0]);
+      return {
+        reply: parsed.reply || rawText,
+        action: parsed.action || { type: 'none' }
+      };
+    } catch {
+      // Fall through to rawText
+    }
+  }
+
+  return {
+    reply: rawText,
+    action: { type: 'none' }
+  };
 };

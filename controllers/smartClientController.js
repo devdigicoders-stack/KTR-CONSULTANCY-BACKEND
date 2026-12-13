@@ -3,7 +3,7 @@ const path = require('path');
 const crypto = require('crypto');
 const SmartClientFolder = require('../models/SmartClientFolder');
 const ShareLink = require('../models/ShareLink');
-const { classifyDocumentWithAI, learnFromStaffRename } = require('../utils/aiDocClassifier');
+const { classifyDocumentWithAI, learnFromStaffRename, runSmartAiAssistant } = require('../utils/aiDocClassifier');
 const { mergeAadhaarFilesToPdf } = require('../utils/aadhaarMerger');
 
 const UPLOADS_DIR = path.join(__dirname, '../uploads');
@@ -44,18 +44,26 @@ const isAadhaarDoc = (doc) => {
   return cat.includes('aadhaar') || cat.includes('aadhar') || title.includes('aadhaar') || title.includes('aadhar') || orig.includes('aadhaar') || orig.includes('aadhar');
 };
 
-const buildDocEntry = ({ file, aiResult, finalTitle, extractedText, userId, uploaderName }) => {
+const buildDocEntry = ({ file, originalFile, meta, aiResult, finalTitle, extractedText, userId, uploaderName }) => {
   const isPdf = file.originalname.toLowerCase().endsWith('.pdf') || file.mimetype === 'application/pdf';
   const isImg = /\.(jpg|jpeg|png|webp|jfif|gif|bmp)$/i.test(file.originalname) || file.mimetype?.startsWith('image/');
+  const isReadable = meta?.isReadable === false || aiResult?.isReadable === false ? false : true;
+  const readabilityWarning = !isReadable
+    ? (aiResult?.readabilityWarning || meta?.readabilityWarning || 'Document uploaded, but it is not clearly readable. Please upload a clearer image.')
+    : '';
   return {
-    originalName: file.originalname,
+    originalName: meta?.originalName || originalFile?.originalname || file.originalname,
     aiTitle: finalTitle,
     detectedCategory: aiResult.detectedCategory,
     detectedSubInfo: aiResult.detectedSubInfo,
     confidence: aiResult.confidence,
     fileUrl: `/uploads/${file.filename}`,
+    originalFileUrl: originalFile ? `/uploads/${originalFile.filename}` : '',
     fileType: isPdf ? 'pdf' : isImg ? 'image' : 'other',
     fileSize: file.size || 0,
+    isReadable,
+    readabilityWarning,
+    aiEnhanced: !!meta?.aiEnhanced,
     extractedTextSnippet: (extractedText || '').slice(0, 500),
     uploadedBy: userId,
     uploadedByName: uploaderName,
@@ -102,12 +110,12 @@ const consolidateAadhaarDocsInFolder = async (folderDocs, clientName, userId, up
     .filter((_, idx) => !dropSet.has(idx));
 };
 
-// @desc    Get all Smart Client Folders
+// @desc    Get all active Smart Client Folders
 // @route   GET /api/smart-clients
 // @access  Private (Staff/Admin)
 exports.getSmartClientFolders = async (req, res) => {
   try {
-    const folders = await SmartClientFolder.find().sort({ updatedAt: -1 });
+    const folders = await SmartClientFolder.find({ isDeleted: { $ne: true } }).sort({ updatedAt: -1 });
     res.json({ success: true, data: folders });
   } catch (error) {
     console.error('Get Smart Client Folders Error:', error);
@@ -141,8 +149,14 @@ exports.createSmartClientFolder = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Client Name is required.' });
     }
 
-    const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+    const uploadedFiles = Array.isArray(req.files)
+      ? req.files
+      : Array.isArray(req.files?.files)
+      ? req.files.files
+      : [];
+    const originalFiles = Array.isArray(req.files?.originalFiles) ? req.files.originalFiles : [];
     const extractedTexts = parseExtractedTexts(req.body.extractedTexts);
+    const imageMetas = parseExtractedTexts(req.body.imageMetas);
     const uploaderName = req.user?.name || 'Staff';
     const userId = req.user?._id || req.adminId;
 
@@ -151,17 +165,19 @@ exports.createSmartClientFolder = async (req, res) => {
 
     for (let i = 0; i < uploadedFiles.length; i++) {
       const file = uploadedFiles[i];
+      const meta = imageMetas[i] || {};
+      const origFile = typeof meta.originalFileIndex === 'number' ? originalFiles[meta.originalFileIndex] : null;
       const extractedText = extractedTexts[i] || '';
       const aiResult = await classifyDocumentWithAI({
         clientName: clientName.trim(),
-        originalName: file.originalname,
+        originalName: meta.originalName || origFile?.originalname || file.originalname,
         extractedText,
         filePath: file.path,
         mimeType: file.mimetype
       });
 
       const finalTitle = ensureUniqueAiTitle(aiResult.aiTitle, existingTitles);
-      docs.push(buildDocEntry({ file, aiResult, finalTitle, extractedText, userId, uploaderName }));
+      docs.push(buildDocEntry({ file, originalFile: origFile, meta, aiResult, finalTitle, extractedText, userId, uploaderName }));
     }
 
     // Auto-merge 2+ Aadhaar parts into 1 single PDF
@@ -201,12 +217,18 @@ exports.uploadToSmartClientFolder = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Client folder not found' });
     }
 
-    const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+    const uploadedFiles = Array.isArray(req.files)
+      ? req.files
+      : Array.isArray(req.files?.files)
+      ? req.files.files
+      : [];
     if (uploadedFiles.length === 0) {
       return res.status(400).json({ success: false, message: 'Please select at least one file to upload.' });
     }
 
+    const originalFiles = Array.isArray(req.files?.originalFiles) ? req.files.originalFiles : [];
     const extractedTexts = parseExtractedTexts(req.body.extractedTexts);
+    const imageMetas = parseExtractedTexts(req.body.imageMetas);
     const uploaderName = req.user?.name || 'Staff';
     const userId = req.user?._id || req.adminId;
 
@@ -217,17 +239,19 @@ exports.uploadToSmartClientFolder = async (req, res) => {
     const newDocs = [];
     for (let i = 0; i < uploadedFiles.length; i++) {
       const file = uploadedFiles[i];
+      const meta = imageMetas[i] || {};
+      const origFile = typeof meta.originalFileIndex === 'number' ? originalFiles[meta.originalFileIndex] : null;
       const extractedText = extractedTexts[i] || '';
       const aiResult = await classifyDocumentWithAI({
         clientName: folder.clientName,
-        originalName: file.originalname,
+        originalName: meta.originalName || origFile?.originalname || file.originalname,
         extractedText,
         filePath: file.path,
         mimeType: file.mimetype
       });
 
       const finalTitle = ensureUniqueAiTitle(aiResult.aiTitle, existingTitles);
-      newDocs.push(buildDocEntry({ file, aiResult, finalTitle, extractedText, userId, uploaderName }));
+      newDocs.push(buildDocEntry({ file, originalFile: origFile, meta, aiResult, finalTitle, extractedText, userId, uploaderName }));
     }
 
     const combined = [...(folder.documents || []).map(d => d.toObject ? d.toObject() : d), ...newDocs];
@@ -263,6 +287,9 @@ exports.updateSmartClientDocument = async (req, res) => {
     if (typeof req.body.aiTitle === 'string' && req.body.aiTitle.trim()) {
       const newTitle = req.body.aiTitle.trim();
       doc.aiTitle = newTitle;
+      if (/aadhaa?r/i.test(newTitle)) {
+        doc.detectedCategory = 'Aadhaar Card';
+      }
       doc.detectedSubInfo = 'Renamed by Staff (AI Learned)';
       // Teach AI from staff correction
       await learnFromStaffRename({
@@ -277,6 +304,15 @@ exports.updateSmartClientDocument = async (req, res) => {
       doc.notes = req.body.notes.trim();
     }
 
+    // If folder now has 2+ Aadhaar docs after rename, auto-merge them into 1 PDF
+    const currentDocs = (folder.documents || []).map(d => (d.toObject ? d.toObject() : d));
+    folder.documents = await consolidateAadhaarDocsInFolder(
+      currentDocs,
+      folder.clientName,
+      req.user?._id || req.adminId,
+      req.user?.name || 'Staff'
+    );
+
     await folder.save();
     res.json({ success: true, message: 'Document updated & AI trained for future uploads!', data: folder });
   } catch (error) {
@@ -285,7 +321,7 @@ exports.updateSmartClientDocument = async (req, res) => {
   }
 };
 
-// @desc    Delete a document inside a Smart Client Folder
+// @desc    Soft-delete a document inside a Smart Client Folder (Admin backup preserved)
 // @route   DELETE /api/smart-clients/:id/documents/:docId
 // @access  Private (Staff/Admin)
 exports.deleteSmartClientDocument = async (req, res) => {
@@ -300,6 +336,20 @@ exports.deleteSmartClientDocument = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Document not found' });
     }
 
+    if (!folder.deletedDocuments) folder.deletedDocuments = [];
+    folder.deletedDocuments.push({
+      originalName: doc.originalName,
+      aiTitle: doc.aiTitle,
+      detectedCategory: doc.detectedCategory,
+      fileUrl: doc.fileUrl,
+      originalFileUrl: doc.originalFileUrl || '',
+      fileType: doc.fileType,
+      fileSize: doc.fileSize,
+      deletedAt: new Date(),
+      deletedBy: req.user?._id || req.adminId,
+      deletedByName: req.user?.name || 'Staff'
+    });
+
     folder.documents.pull(req.params.docId);
     await folder.save();
     res.json({ success: true, message: 'Document removed', data: folder });
@@ -309,18 +359,86 @@ exports.deleteSmartClientDocument = async (req, res) => {
   }
 };
 
-// @desc    Delete an entire Smart Client Folder
+// @desc    Soft-delete an entire Smart Client Folder (Admin backup preserved)
 // @route   DELETE /api/smart-clients/:id
 // @access  Private (Staff/Admin)
 exports.deleteSmartClientFolder = async (req, res) => {
   try {
-    const folder = await SmartClientFolder.findByIdAndDelete(req.params.id);
+    const folder = await SmartClientFolder.findById(req.params.id);
     if (!folder) {
       return res.status(404).json({ success: false, message: 'Client folder not found' });
     }
-    res.json({ success: true, message: 'Client folder deleted' });
+    folder.isDeleted = true;
+    folder.deletedAt = new Date();
+    folder.deletedBy = req.user?._id || req.adminId;
+    folder.deletedByName = req.user?.name || 'Staff';
+    await folder.save();
+    res.json({ success: true, message: 'Client folder moved to Admin backup' });
   } catch (error) {
     console.error('Delete Smart Client Folder Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Get Admin-Only Backup of deleted Smart Client Folders & Documents
+// @route   GET /api/smart-clients/admin/backups
+// @access  Private (Admin ONLY)
+exports.getSmartClientAdminBackups = async (req, res) => {
+  try {
+    if (req.user?.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Admin access required for backups' });
+    }
+    const folders = await SmartClientFolder.find({
+      $or: [{ isDeleted: true }, { 'deletedDocuments.0': { $exists: true } }]
+    }).sort({ deletedAt: -1, updatedAt: -1 });
+    res.json({ success: true, data: folders });
+  } catch (error) {
+    console.error('Get Smart Client Backups Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Restore a soft-deleted Smart Client Folder or Document (Admin ONLY)
+// @route   POST /api/smart-clients/admin/backups/:id/restore
+// @access  Private (Admin ONLY)
+exports.restoreSmartClientBackup = async (req, res) => {
+  try {
+    if (req.user?.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Admin access required to restore backups' });
+    }
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Backup folder not found' });
+    }
+
+    const { docId } = req.body || {};
+    if (docId) {
+      const delDoc = (folder.deletedDocuments || []).find(d => d._id?.toString() === docId.toString());
+      if (!delDoc) {
+        return res.status(404).json({ success: false, message: 'Deleted document not found in backup' });
+      }
+      folder.documents.push({
+        originalName: delDoc.originalName || 'Document',
+        aiTitle: delDoc.aiTitle || delDoc.originalName || 'Restored Document',
+        detectedCategory: delDoc.detectedCategory || 'Document',
+        detectedSubInfo: 'Restored by Admin',
+        fileUrl: delDoc.fileUrl,
+        originalFileUrl: delDoc.originalFileUrl || '',
+        fileType: delDoc.fileType || 'pdf',
+        fileSize: delDoc.fileSize || 0,
+        uploadedByName: delDoc.deletedByName || 'Restored'
+      });
+      folder.deletedDocuments = folder.deletedDocuments.filter(d => d._id?.toString() !== docId.toString());
+      await folder.save();
+      return res.json({ success: true, message: 'Document restored successfully!', data: folder });
+    }
+
+    folder.isDeleted = false;
+    folder.deletedAt = null;
+    await folder.save();
+    res.json({ success: true, message: 'Client folder restored successfully!', data: folder });
+  } catch (error) {
+    console.error('Restore Smart Client Backup Error:', error);
     res.status(500).json({ success: false, message: 'Server error: ' + error.message });
   }
 };
@@ -356,5 +474,69 @@ exports.createSmartClientShareLink = async (req, res) => {
   } catch (error) {
     console.error('Create Smart Client ShareLink Error:', error);
     res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    AI Document Assistant: Q&A (Bank balance, Salary, EMI, ITR) + Merge commands
+// @route   POST /api/smart-clients/:id/ai-assistant
+// @access  Private (Staff/Admin)
+exports.aiAssistant = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+
+    const { prompt, selectedDocIds = [] } = req.body;
+    if (!prompt || !prompt.trim()) {
+      return res.status(400).json({ success: false, message: 'Please enter a question or command.' });
+    }
+
+    const aiOut = await runSmartAiAssistant({
+      folder,
+      prompt: prompt.trim(),
+      selectedDocIds: Array.isArray(selectedDocIds) ? selectedDocIds : [],
+      uploadsDir: UPLOADS_DIR
+    });
+
+    let actionExecuted = null;
+    if (aiOut?.action?.type === 'merge' && Array.isArray(aiOut.action.docIds) && aiOut.action.docIds.length >= 2) {
+      const targetDocs = aiOut.action.docIds
+        .map(id => folder.documents.id(id))
+        .filter(Boolean);
+
+      if (targetDocs.length >= 2) {
+        const merged = await mergeAadhaarFilesToPdf(targetDocs, UPLOADS_DIR, 'smart-ai-merged');
+        if (merged) {
+          const firstName = (folder.clientName || 'Client').trim().split(/\s+/)[0] || 'Client';
+          const newTitle = (aiOut.action.newTitle || `${firstName} Merged Document`).trim();
+          folder.documents.push({
+            originalName: targetDocs.map(d => d.aiTitle).join(' + '),
+            aiTitle: newTitle,
+            detectedCategory: 'Merged PDF',
+            detectedSubInfo: `AI Merged (${targetDocs.length} files)`,
+            confidence: 'high',
+            fileUrl: merged.fileUrl,
+            fileType: 'pdf',
+            fileSize: merged.fileSize,
+            uploadedBy: req.user?._id || req.adminId,
+            uploadedByName: req.user?.name || 'Staff',
+            uploadedAt: new Date()
+          });
+          await folder.save();
+          actionExecuted = 'merge';
+        }
+      }
+    }
+
+    res.json({
+      success: true,
+      reply: aiOut.reply,
+      actionExecuted,
+      data: folder
+    });
+  } catch (error) {
+    console.error('Smart Client AI Assistant Error:', error);
+    res.status(500).json({ success: false, message: error.message || 'AI Assistant failed' });
   }
 };

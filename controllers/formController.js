@@ -563,6 +563,15 @@ exports.submitPublicForm = async (req, res) => {
       addressProofUrl: 'addressProofUrl'
     };
 
+    let imageMetasMap = {};
+    try {
+      if (bodyData.imageMetas) {
+        imageMetasMap = JSON.parse(bodyData.imageMetas);
+      }
+    } catch {
+      imageMetasMap = {};
+    }
+
     // Process all uploaded files
     if (req.files) {
       const filesList = Array.isArray(req.files) ? req.files : Object.values(req.files).flat();
@@ -596,12 +605,16 @@ exports.submitPublicForm = async (req, res) => {
         const extractedPwd = (typeof clientPwd === 'string' ? clientPwd.trim() : '') || extractPasswordFromText(bodyData.notes);
         const encPwd = extractedPwd ? encryptPassword(extractedPwd) : '';
 
+        const fileMeta = imageMetasMap[f.originalname] || {};
         uploadedList.push({
           name: cleanDocTitle,
           fileUrl,
           docType: fieldName,
           notes: 'Link Submission',
-          password: encPwd
+          password: encPwd,
+          aiEnhanced: !!fileMeta.aiEnhanced,
+          isReadable: fileMeta.isReadable !== false,
+          readabilityWarning: fileMeta.readabilityWarning || ''
         });
 
         if (standardMap[fieldName] && !docFieldUpdates[standardMap[fieldName]]) {
@@ -644,7 +657,7 @@ exports.submitPublicForm = async (req, res) => {
     const submittedFields = [];
     Object.entries(bodyData).forEach(([key, val]) => {
       if (val === undefined || val === null || val === '') return;
-      if (key === 'applicants' || key === 'requestedDocs') return;
+      if (key === 'applicants' || key === 'requestedDocs' || key === 'imageMetas') return;
 
       let label = fieldMap.get(key) || standardLabels[key];
       if (!label) {

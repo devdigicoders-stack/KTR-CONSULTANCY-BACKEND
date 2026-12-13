@@ -26,6 +26,10 @@ const smartDocumentSchema = new mongoose.Schema({
     type: String,
     required: true
   },
+  originalFileUrl: {
+    type: String,
+    default: ''
+  },
   fileType: {
     type: String,
     default: 'pdf'
@@ -33,6 +37,18 @@ const smartDocumentSchema = new mongoose.Schema({
   fileSize: {
     type: Number,
     default: 0
+  },
+  isReadable: {
+    type: Boolean,
+    default: true
+  },
+  readabilityWarning: {
+    type: String,
+    default: ''
+  },
+  aiEnhanced: {
+    type: Boolean,
+    default: false
   },
   notes: {
     type: String,
@@ -83,6 +99,36 @@ const smartClientFolderSchema = new mongoose.Schema(
       default: 0
     },
     documents: [smartDocumentSchema],
+    deletedDocuments: [
+      {
+        originalName: String,
+        aiTitle: String,
+        detectedCategory: String,
+        fileUrl: String,
+        originalFileUrl: String,
+        fileType: String,
+        fileSize: Number,
+        deletedAt: { type: Date, default: Date.now },
+        deletedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+        deletedByName: String
+      }
+    ],
+    isDeleted: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    deletedAt: {
+      type: Date
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'Admin'
+    },
+    deletedByName: {
+      type: String,
+      default: ''
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Admin'

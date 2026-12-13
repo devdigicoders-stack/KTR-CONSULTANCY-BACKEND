@@ -12,7 +12,10 @@ const {
   updateSmartClientDocument,
   deleteSmartClientDocument,
   deleteSmartClientFolder,
-  createSmartClientShareLink
+  createSmartClientShareLink,
+  aiAssistant,
+  getSmartClientAdminBackups,
+  restoreSmartClientBackup
 } = require('../controllers/smartClientController');
 
 const storage = multer.diskStorage({
@@ -36,16 +39,26 @@ const upload = multer({
   limits: { fileSize: 1024 * 1024 * 1024 }
 });
 
+const uploadFields = upload.fields([
+  { name: 'files', maxCount: 200 },
+  { name: 'originalFiles', maxCount: 200 }
+]);
+
+// Admin-Only Backup Routes (must be before /:id)
+router.get('/admin/backups', protect, getSmartClientAdminBackups);
+router.post('/admin/backups/:id/restore', protect, restoreSmartClientBackup);
+
 router.route('/')
   .get(protect, getSmartClientFolders)
-  .post(protect, upload.array('files', 200), createSmartClientFolder);
+  .post(protect, uploadFields, createSmartClientFolder);
 
 router.route('/:id')
   .get(protect, getSmartClientFolderById)
   .delete(protect, deleteSmartClientFolder);
 
-router.post('/:id/upload', protect, upload.array('files', 200), uploadToSmartClientFolder);
+router.post('/:id/upload', protect, uploadFields, uploadToSmartClientFolder);
 router.post('/:id/share-link', protect, createSmartClientShareLink);
+router.post('/:id/ai-assistant', protect, aiAssistant);
 
 router.route('/:id/documents/:docId')
   .put(protect, updateSmartClientDocument)

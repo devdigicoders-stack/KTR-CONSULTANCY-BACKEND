@@ -39,9 +39,19 @@ exports.mergeAadhaarFilesToPdf = async (fileItems, uploadsDir, prefix = 'smart-a
         } catch (pdfErr) {
           console.warn('Could not merge PDF part in Aadhaar:', pdfErr.message);
         }
-      } else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.png')) {
+      } else {
         try {
-          const img = lower.endsWith('.png') ? await outPdf.embedPng(bytes) : await outPdf.embedJpg(bytes);
+          const isPngMagic = bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+          const isJpgMagic = bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8;
+          let img = null;
+          if (isPngMagic) {
+            img = await outPdf.embedPng(bytes);
+          } else if (isJpgMagic || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+            img = await outPdf.embedJpg(bytes);
+          } else if (lower.endsWith('.png')) {
+            img = await outPdf.embedPng(bytes);
+          }
+          if (!img) continue;
           const { width, height } = img.scale(1);
           const isLandscape = width > height;
           const pageW = isLandscape ? A4_H : A4_W;

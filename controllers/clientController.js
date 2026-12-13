@@ -701,9 +701,19 @@ exports.addClientDocument = async (req, res) => {
       otherDocUrl: 'Other Document'
     };
 
+    let imageMetasMap = {};
+    try {
+      if (req.body.imageMetas) {
+        imageMetasMap = JSON.parse(req.body.imageMetas);
+      }
+    } catch {
+      imageMetasMap = {};
+    }
+
     uploadedFiles.forEach((file, index) => {
       const fileUrl = `/uploads/${file.filename}`;
       let displayName = cleanDocName || file.originalname || 'Document';
+      const fileMeta = imageMetasMap[file.originalname] || {};
 
       if (targetFolder) {
         targetFolder.documents.push({
@@ -725,7 +735,10 @@ exports.addClientDocument = async (req, res) => {
           notes: notes || '',
           password: encPassword,
           uploadedAt: new Date(),
-          uploadedByName: uploaderName
+          uploadedByName: uploaderName,
+          aiEnhanced: !!fileMeta.aiEnhanced,
+          isReadable: fileMeta.isReadable !== false,
+          readabilityWarning: fileMeta.readabilityWarning || ''
         });
         if (docType && STANDARD_DOC_KEYS.includes(docType) && !client[docType]) {
           client[docType] = fileUrl;
@@ -2534,6 +2547,7 @@ exports.getPublicSharedClientDocs = async (req, res) => {
               _id: folder._id,
               fullName: folder.clientName,
               dob: folder.dob,
+              age: folder.dob ? calculateAge(folder.dob) : null,
               mobile: folder.mobile,
               caseType: folder.caseType || 'Financial / Legal Documentation',
               loanType: folder.caseType || 'Loan',
