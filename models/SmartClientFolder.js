@@ -54,6 +54,10 @@ const smartDocumentSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  subFolderId: {
+    type: mongoose.Schema.Types.ObjectId,
+    default: null
+  },
   extractedTextSnippet: {
     type: String,
     default: ''
@@ -99,6 +103,19 @@ const smartClientFolderSchema = new mongoose.Schema(
       default: 0
     },
     documents: [smartDocumentSchema],
+    subfolders: [
+      {
+        name: { type: String, required: true, trim: true },
+        parentSubFolderId: { type: mongoose.Schema.Types.ObjectId, default: null },
+        createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+        createdByName: { type: String, default: 'Staff' },
+        createdAt: { type: Date, default: Date.now },
+        isDeleted: { type: Boolean, default: false },
+        deletedAt: { type: Date },
+        deletedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+        deletedByName: { type: String, default: '' }
+      }
+    ],
     deletedDocuments: [
       {
         originalName: String,

@@ -44,7 +44,7 @@ const isAadhaarDoc = (doc) => {
   return cat.includes('aadhaar') || cat.includes('aadhar') || title.includes('aadhaar') || title.includes('aadhar') || orig.includes('aadhaar') || orig.includes('aadhar');
 };
 
-const buildDocEntry = ({ file, originalFile, meta, aiResult, finalTitle, extractedText, userId, uploaderName }) => {
+const buildDocEntry = ({ file, originalFile, meta, aiResult, finalTitle, extractedText, userId, uploaderName, subFolderId = null }) => {
   const isPdf = file.originalname.toLowerCase().endsWith('.pdf') || file.mimetype === 'application/pdf';
   const isImg = /\.(jpg|jpeg|png|webp|jfif|gif|bmp)$/i.test(file.originalname) || file.mimetype?.startsWith('image/');
   const isReadable = meta?.isReadable === false || aiResult?.isReadable === false ? false : true;
@@ -64,6 +64,7 @@ const buildDocEntry = ({ file, originalFile, meta, aiResult, finalTitle, extract
     isReadable,
     readabilityWarning,
     aiEnhanced: !!meta?.aiEnhanced,
+    subFolderId: subFolderId || null,
     extractedTextSnippet: (extractedText || '').slice(0, 500),
     uploadedBy: userId,
     uploadedByName: uploaderName,
@@ -72,42 +73,50 @@ const buildDocEntry = ({ file, originalFile, meta, aiResult, finalTitle, extract
 };
 
 /**
- * Merges 2+ Aadhaar docs in a folder (either from the same batch or across uploads) into 1 PDF.
+ * Merges 2+ Aadhaar docs in a folder/subfolder into 1 PDF (grouped per subFolderId).
  */
 const consolidateAadhaarDocsInFolder = async (folderDocs, clientName, userId, uploaderName) => {
-  const aadhaarIndices = [];
+  const groups = new Map();
   folderDocs.forEach((d, idx) => {
-    if (isAadhaarDoc(d)) aadhaarIndices.push(idx);
+    if (!isAadhaarDoc(d)) return;
+    const key = d.subFolderId ? String(d.subFolderId) : 'root';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(idx);
   });
 
-  if (aadhaarIndices.length < 2) return folderDocs;
+  let updatedDocs = [...folderDocs];
+  const dropSet = new Set();
 
-  const aadhaarItems = aadhaarIndices.map(idx => folderDocs[idx]);
-  const merged = await mergeAadhaarFilesToPdf(aadhaarItems, UPLOADS_DIR, 'smart-aadhaar');
-  if (!merged) return folderDocs;
+  for (const [, aadhaarIndices] of groups.entries()) {
+    if (aadhaarIndices.length < 2) continue;
+    const aadhaarItems = aadhaarIndices.map(idx => updatedDocs[idx]);
+    const merged = await mergeAadhaarFilesToPdf(aadhaarItems, UPLOADS_DIR, 'smart-aadhaar');
+    if (!merged) continue;
 
-  const firstName = (clientName || 'Client').trim().split(/\s+/)[0] || 'Client';
-  const mergedDoc = {
-    originalName: 'Aadhaar Front + Back (Merged)',
-    aiTitle: `${firstName} Aadhaar`,
-    detectedCategory: 'Aadhaar Card',
-    detectedSubInfo: `Merged ${aadhaarItems.length}-Part Aadhaar PDF`,
-    confidence: 'high',
-    fileUrl: merged.fileUrl,
-    fileType: 'pdf',
-    fileSize: merged.fileSize,
-    extractedTextSnippet: aadhaarItems.map(a => a.extractedTextSnippet || '').join(' ').slice(0, 500),
-    uploadedBy: userId,
-    uploadedByName: uploaderName,
-    uploadedAt: new Date()
-  };
+    const firstName = (clientName || 'Client').trim().split(/\s+/)[0] || 'Client';
+    const firstIdx = aadhaarIndices[0];
+    const targetSubFolderId = updatedDocs[firstIdx]?.subFolderId || null;
 
-  // Replace the first Aadhaar entry with the merged PDF and drop the rest
-  const firstIdx = aadhaarIndices[0];
-  const dropSet = new Set(aadhaarIndices.slice(1));
-  return folderDocs
-    .map((d, idx) => (idx === firstIdx ? mergedDoc : d))
-    .filter((_, idx) => !dropSet.has(idx));
+    updatedDocs[firstIdx] = {
+      originalName: 'Aadhaar Front + Back (Merged)',
+      aiTitle: `${firstName} Aadhaar`,
+      detectedCategory: 'Aadhaar Card',
+      detectedSubInfo: `Merged ${aadhaarItems.length}-Part Aadhaar PDF`,
+      confidence: 'high',
+      fileUrl: merged.fileUrl,
+      fileType: 'pdf',
+      fileSize: merged.fileSize,
+      subFolderId: targetSubFolderId,
+      extractedTextSnippet: aadhaarItems.map(a => a.extractedTextSnippet || '').join(' ').slice(0, 500),
+      uploadedBy: userId,
+      uploadedByName: uploaderName,
+      uploadedAt: new Date()
+    };
+
+    aadhaarIndices.slice(1).forEach(idx => dropSet.add(idx));
+  }
+
+  return updatedDocs.filter((_, idx) => !dropSet.has(idx));
 };
 
 // @desc    Get all active Smart Client Folders
@@ -229,6 +238,7 @@ exports.uploadToSmartClientFolder = async (req, res) => {
     const originalFiles = Array.isArray(req.files?.originalFiles) ? req.files.originalFiles : [];
     const extractedTexts = parseExtractedTexts(req.body.extractedTexts);
     const imageMetas = parseExtractedTexts(req.body.imageMetas);
+    const targetSubFolderId = req.body.subFolderId && String(req.body.subFolderId).trim() ? String(req.body.subFolderId).trim() : null;
     const uploaderName = req.user?.name || 'Staff';
     const userId = req.user?._id || req.adminId;
 
@@ -251,7 +261,17 @@ exports.uploadToSmartClientFolder = async (req, res) => {
       });
 
       const finalTitle = ensureUniqueAiTitle(aiResult.aiTitle, existingTitles);
-      newDocs.push(buildDocEntry({ file, originalFile: origFile, meta, aiResult, finalTitle, extractedText, userId, uploaderName }));
+      newDocs.push(buildDocEntry({
+        file,
+        originalFile: origFile,
+        meta,
+        aiResult,
+        finalTitle,
+        extractedText,
+        userId,
+        uploaderName,
+        subFolderId: targetSubFolderId
+      }));
     }
 
     const combined = [...(folder.documents || []).map(d => d.toObject ? d.toObject() : d), ...newDocs];
@@ -538,5 +558,153 @@ exports.aiAssistant = async (req, res) => {
   } catch (error) {
     console.error('Smart Client AI Assistant Error:', error);
     res.status(500).json({ success: false, message: error.message || 'AI Assistant failed' });
+  }
+};
+
+// @desc    Create a subfolder inside a Smart Client Folder (e.g. Firm Name, FY 25-26, Home Loan)
+// @route   POST /api/smart-clients/:id/subfolders
+// @access  Private (Staff/Admin)
+exports.createSubfolder = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const { name, parentSubFolderId = null } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ success: false, message: 'Folder name is required.' });
+    }
+
+    folder.subfolders = folder.subfolders || [];
+    folder.subfolders.push({
+      name: name.trim(),
+      parentSubFolderId: parentSubFolderId || null,
+      createdBy: req.user?._id || req.adminId,
+      createdByName: req.user?.name || 'Staff',
+      createdAt: new Date()
+    });
+    await folder.save();
+    res.status(201).json({ success: true, message: 'Folder created!', data: folder });
+  } catch (error) {
+    console.error('Create Subfolder Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Rename a subfolder inside a Smart Client Folder
+// @route   PUT /api/smart-clients/:id/subfolders/:subId
+// @access  Private (Staff/Admin)
+exports.renameSubfolder = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const sub = folder.subfolders?.id(req.params.subId);
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'Subfolder not found' });
+    }
+    const { name } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ success: false, message: 'Folder name is required.' });
+    }
+    sub.name = name.trim();
+    await folder.save();
+    res.json({ success: true, message: 'Folder renamed!', data: folder });
+  } catch (error) {
+    console.error('Rename Subfolder Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Soft-delete a subfolder (and move its docs to Admin backup)
+// @route   DELETE /api/smart-clients/:id/subfolders/:subId
+// @access  Private (Staff/Admin)
+exports.deleteSubfolder = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const sub = folder.subfolders?.id(req.params.subId);
+    if (!sub) {
+      return res.status(404).json({ success: false, message: 'Subfolder not found' });
+    }
+
+    // Collect this subfolder + any nested child subfolders
+    const toDeleteIds = new Set([String(sub._id)]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const s of folder.subfolders || []) {
+        if (s.parentSubFolderId && toDeleteIds.has(String(s.parentSubFolderId)) && !toDeleteIds.has(String(s._id))) {
+          toDeleteIds.add(String(s._id));
+          added = true;
+        }
+      }
+    }
+
+    const userId = req.user?._id || req.adminId;
+    const deleterName = req.user?.name || 'Staff';
+
+    for (const s of folder.subfolders || []) {
+      if (toDeleteIds.has(String(s._id))) {
+        s.isDeleted = true;
+        s.deletedAt = new Date();
+        s.deletedBy = userId;
+        s.deletedByName = deleterName;
+      }
+    }
+
+    folder.deletedDocuments = folder.deletedDocuments || [];
+    const remainingDocs = [];
+    for (const d of folder.documents || []) {
+      if (d.subFolderId && toDeleteIds.has(String(d.subFolderId))) {
+        folder.deletedDocuments.push({
+          originalName: d.originalName,
+          aiTitle: d.aiTitle,
+          detectedCategory: d.detectedCategory,
+          fileUrl: d.fileUrl,
+          originalFileUrl: d.originalFileUrl || '',
+          fileType: d.fileType,
+          fileSize: d.fileSize,
+          deletedAt: new Date(),
+          deletedBy: userId,
+          deletedByName: deleterName
+        });
+      } else {
+        remainingDocs.push(d);
+      }
+    }
+    folder.documents = remainingDocs;
+
+    await folder.save();
+    res.json({ success: true, message: 'Folder deleted (backup preserved for Admin).', data: folder });
+  } catch (error) {
+    console.error('Delete Subfolder Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Move a document to root or a subfolder inside the same Smart Client Folder
+// @route   POST /api/smart-clients/:id/documents/:docId/move
+// @access  Private (Staff/Admin)
+exports.moveDocumentToSubfolder = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const doc = folder.documents.id(req.params.docId);
+    if (!doc) {
+      return res.status(404).json({ success: false, message: 'Document not found' });
+    }
+    const { subFolderId = null } = req.body;
+    doc.subFolderId = subFolderId || null;
+    await folder.save();
+    res.json({ success: true, message: 'Document moved!', data: folder });
+  } catch (error) {
+    console.error('Move Document Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
   }
 };

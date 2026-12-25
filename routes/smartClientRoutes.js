@@ -15,7 +15,11 @@ const {
   createSmartClientShareLink,
   aiAssistant,
   getSmartClientAdminBackups,
-  restoreSmartClientBackup
+  restoreSmartClientBackup,
+  createSubfolder,
+  renameSubfolder,
+  deleteSubfolder,
+  moveDocumentToSubfolder
 } = require('../controllers/smartClientController');
 
 const storage = multer.diskStorage({
@@ -58,6 +62,10 @@ router.route('/:id')
 
 router.post('/:id/upload', protect, uploadFields, uploadToSmartClientFolder);
 router.post('/:id/share-link', protect, createSmartClientShareLink);
+router.post('/:id/subfolders', protect, createSubfolder);
+router.put('/:id/subfolders/:subId', protect, renameSubfolder);
+router.delete('/:id/subfolders/:subId', protect, deleteSubfolder);
+router.post('/:id/documents/:docId/move', protect, moveDocumentToSubfolder);
 router.post('/:id/ai-assistant', protect, aiAssistant);
 
 router.route('/:id/documents/:docId')
