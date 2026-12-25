@@ -21,7 +21,11 @@ exports.mergeAadhaarFilesToPdf = async (fileItems, uploadsDir, prefix = 'smart-a
     const A4_W = 595.28;
     const A4_H = 841.89;
     const MARGIN = 24;
+    // Standard CR80 ID card dimensions on A4 (85.6mm x 54mm -> ~242.65pt x 153.07pt)
+    const ID_W = 242.65;
+    const ID_H = 153.07;
     let addedAny = false;
+    const embeddedImages = [];
 
     for (const item of fileItems) {
       const fullPath = item.filePath || (item.fileUrl ? path.join(uploadsDir, path.basename(item.fileUrl)) : null);
@@ -52,27 +56,37 @@ exports.mergeAadhaarFilesToPdf = async (fileItems, uploadsDir, prefix = 'smart-a
             img = await outPdf.embedPng(bytes);
           }
           if (!img) continue;
-          const { width, height } = img.scale(1);
-          const isLandscape = width > height;
-          const pageW = isLandscape ? A4_H : A4_W;
-          const pageH = isLandscape ? A4_W : A4_H;
-          const page = outPdf.addPage([pageW, pageH]);
-
-          const availW = pageW - MARGIN * 2;
-          const availH = pageH - MARGIN * 2;
-          const ratio = Math.min(availW / width, availH / height);
-          const drawW = width * ratio;
-          const drawH = height * ratio;
-          page.drawImage(img, {
-            x: (pageW - drawW) / 2,
-            y: (pageH - drawH) / 2,
-            width: drawW,
-            height: drawH
-          });
-          addedAny = true;
+          embeddedImages.push(img);
         } catch (imgErr) {
           console.warn('Could not embed image part in Aadhaar:', imgErr.message);
         }
+      }
+    }
+
+    // Place Aadhaar images at standard ID card size (Front + Back on 1 A4 page)
+    if (embeddedImages.length > 0) {
+      const gapY = 28;
+      for (let i = 0; i < embeddedImages.length; i += 2) {
+        const page = outPdf.addPage([A4_W, A4_H]);
+        const pair = embeddedImages.slice(i, i + 2);
+        const totalBlockH = pair.length * ID_H + (pair.length - 1) * gapY;
+        const startTopY = A4_H - (A4_H - totalBlockH) / 2;
+
+        pair.forEach((img, slotIdx) => {
+          const { width, height } = img.scale(1);
+          const boxX = (A4_W - ID_W) / 2;
+          const boxY = startTopY - (slotIdx + 1) * ID_H - slotIdx * gapY;
+          const ratio = Math.min(ID_W / width, ID_H / height);
+          const drawW = width * ratio;
+          const drawH = height * ratio;
+          page.drawImage(img, {
+            x: boxX + (ID_W - drawW) / 2,
+            y: boxY + (ID_H - drawH) / 2,
+            width: drawW,
+            height: drawH
+          });
+        });
+        addedAny = true;
       }
     }
 
