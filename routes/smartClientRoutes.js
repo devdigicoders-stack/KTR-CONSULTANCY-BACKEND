@@ -19,7 +19,9 @@ const {
   createSubfolder,
   renameSubfolder,
   deleteSubfolder,
-  moveDocumentToSubfolder
+  moveDocumentToSubfolder,
+  copyDocumentsToSubfolder,
+  reorderSmartClientDocuments
 } = require('../controllers/smartClientController');
 
 const storage = multer.diskStorage({
@@ -65,6 +67,8 @@ router.post('/:id/share-link', protect, createSmartClientShareLink);
 router.post('/:id/subfolders', protect, createSubfolder);
 router.put('/:id/subfolders/:subId', protect, renameSubfolder);
 router.delete('/:id/subfolders/:subId', protect, deleteSubfolder);
+router.post('/:id/documents/copy-to-folder', protect, copyDocumentsToSubfolder);
+router.put('/:id/documents/reorder', protect, reorderSmartClientDocuments);
 router.post('/:id/documents/:docId/move', protect, moveDocumentToSubfolder);
 router.post('/:id/ai-assistant', protect, aiAssistant);
 

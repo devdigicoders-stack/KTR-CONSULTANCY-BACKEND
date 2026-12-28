@@ -686,7 +686,7 @@ exports.deleteSubfolder = async (req, res) => {
   }
 };
 
-// @desc    Move a document to root or a subfolder inside the same Smart Client Folder
+// @desc    Copy a document to root or a subfolder inside the same Smart Client Folder (keeps original)
 // @route   POST /api/smart-clients/:id/documents/:docId/move
 // @access  Private (Staff/Admin)
 exports.moveDocumentToSubfolder = async (req, res) => {
@@ -699,12 +699,97 @@ exports.moveDocumentToSubfolder = async (req, res) => {
     if (!doc) {
       return res.status(404).json({ success: false, message: 'Document not found' });
     }
-    const { subFolderId = null } = req.body;
-    doc.subFolderId = subFolderId || null;
-    await folder.save();
-    res.json({ success: true, message: 'Document moved!', data: folder });
+    const targetSubId = req.body.subFolderId ? String(req.body.subFolderId) : null;
+    const alreadyExists = (folder.documents || []).some(
+      d => String(d.subFolderId || '') === String(targetSubId || '') && d.fileUrl === doc.fileUrl
+    );
+    if (!alreadyExists) {
+      const obj = doc.toObject();
+      delete obj._id;
+      obj.subFolderId = targetSubId;
+      folder.documents.push(obj);
+      await folder.save();
+    }
+    res.json({ success: true, message: 'Document copied to folder!', data: folder });
   } catch (error) {
-    console.error('Move Document Error:', error);
+    console.error('Copy Document Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Copy multiple selected documents to root or a subfolder (keeps originals in existing folder)
+// @route   POST /api/smart-clients/:id/documents/copy-to-folder
+// @access  Private (Staff/Admin)
+exports.copyDocumentsToSubfolder = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const { docIds = [], subFolderId = null } = req.body;
+    if (!Array.isArray(docIds) || docIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'Please select at least one document.' });
+    }
+    const targetSubId = subFolderId ? String(subFolderId) : null;
+    let copiedCount = 0;
+
+    for (const dId of docIds) {
+      const doc = folder.documents.id(dId);
+      if (!doc) continue;
+      const alreadyExists = (folder.documents || []).some(
+        d => String(d.subFolderId || '') === String(targetSubId || '') && d.fileUrl === doc.fileUrl
+      );
+      if (alreadyExists) continue;
+      const obj = doc.toObject();
+      delete obj._id;
+      obj.subFolderId = targetSubId;
+      folder.documents.push(obj);
+      copiedCount++;
+    }
+
+    await folder.save();
+    res.json({
+      success: true,
+      message: copiedCount > 0 ? `${copiedCount} document(s) copied to folder!` : 'Selected document(s) already exist in target folder.',
+      data: folder
+    });
+  } catch (error) {
+    console.error('Bulk Copy Documents Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Reorder documents inside a Smart Client Folder (or subfolder)
+// @route   PUT /api/smart-clients/:id/documents/reorder
+// @access  Private (Staff/Admin)
+exports.reorderSmartClientDocuments = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const { orderedDocIds = [] } = req.body;
+    if (!Array.isArray(orderedDocIds) || orderedDocIds.length === 0) {
+      return res.status(400).json({ success: false, message: 'orderedDocIds array is required.' });
+    }
+
+    const orderSet = new Set(orderedDocIds.map(String));
+    const byId = new Map((folder.documents || []).map(d => [String(d._id), d]));
+    const reorderedSubset = orderedDocIds.map(id => byId.get(String(id))).filter(Boolean);
+
+    // Replace positions of the reordered subset in-place while preserving docs from other subfolders
+    let subIdx = 0;
+    folder.documents = (folder.documents || []).map(d => {
+      if (orderSet.has(String(d._id)) && subIdx < reorderedSubset.length) {
+        return reorderedSubset[subIdx++];
+      }
+      return d;
+    });
+
+    await folder.save();
+    res.json({ success: true, message: 'Document order updated!', data: folder });
+  } catch (error) {
+    console.error('Reorder Documents Error:', error);
     res.status(500).json({ success: false, message: 'Server error: ' + error.message });
   }
 };
