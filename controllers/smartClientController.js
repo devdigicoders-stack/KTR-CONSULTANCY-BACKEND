@@ -793,3 +793,60 @@ exports.reorderSmartClientDocuments = async (req, res) => {
     res.status(500).json({ success: false, message: 'Server error: ' + error.message });
   }
 };
+
+// @desc    Merge selected documents (in exact selection serial order) into 1 PDF appended at the end; originals remain untouched
+// @route   POST /api/smart-clients/:id/documents/merge-pdf
+// @access  Private (Staff/Admin)
+exports.mergeSmartClientDocumentsToPdf = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const { docIds = [], title = '', subFolderId = null } = req.body;
+    if (!Array.isArray(docIds) || docIds.length < 2) {
+      return res.status(400).json({ success: false, message: 'Please select at least 2 documents to merge.' });
+    }
+
+    const targetDocs = docIds
+      .map(id => folder.documents.id(id))
+      .filter(Boolean);
+
+    if (targetDocs.length < 2) {
+      return res.status(400).json({ success: false, message: 'Could not find at least 2 valid documents to merge.' });
+    }
+
+    const merged = await mergeAadhaarFilesToPdf(targetDocs, UPLOADS_DIR, 'smart-merged');
+    if (!merged) {
+      return res.status(500).json({ success: false, message: 'Failed to merge selected documents into PDF.' });
+    }
+
+    const firstName = (folder.clientName || 'Client').trim().split(/\s+/)[0] || 'Client';
+    const finalTitle = (title || '').trim() || `${firstName} Merged Document`;
+
+    folder.documents.push({
+      originalName: targetDocs.map(d => d.aiTitle || d.originalName).join(' + '),
+      aiTitle: finalTitle,
+      detectedCategory: 'Merged PDF',
+      detectedSubInfo: `Merged (${targetDocs.length} files)`,
+      confidence: 'high',
+      fileUrl: merged.fileUrl,
+      fileType: 'pdf',
+      fileSize: merged.fileSize,
+      subFolderId: subFolderId || null,
+      uploadedBy: req.user?._id || req.adminId,
+      uploadedByName: req.user?.name || 'Staff',
+      uploadedAt: new Date()
+    });
+
+    await folder.save();
+    res.json({
+      success: true,
+      message: `Merged ${targetDocs.length} files into "${finalTitle}"!`,
+      data: folder
+    });
+  } catch (error) {
+    console.error('Merge Smart Client Docs Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
