@@ -22,7 +22,11 @@ const {
   moveDocumentToSubfolder,
   copyDocumentsToSubfolder,
   reorderSmartClientDocuments,
-  mergeSmartClientDocumentsToPdf
+  mergeSmartClientDocumentsToPdf,
+  analyzeSmartClientCase,
+  addCaseIntelligenceUpdate,
+  updateCaseOutcome,
+  getAiKnowledgeStats
 } = require('../controllers/smartClientController');
 
 const storage = multer.diskStorage({
@@ -51,9 +55,10 @@ const uploadFields = upload.fields([
   { name: 'originalFiles', maxCount: 200 }
 ]);
 
-// Admin-Only Backup Routes (must be before /:id)
+// Admin-Only Backup & AI Knowledge Routes (must be before /:id)
 router.get('/admin/backups', protect, getSmartClientAdminBackups);
 router.post('/admin/backups/:id/restore', protect, restoreSmartClientBackup);
+router.get('/admin/ai-knowledge', protect, getAiKnowledgeStats);
 
 router.route('/')
   .get(protect, getSmartClientFolders)
@@ -72,6 +77,9 @@ router.post('/:id/documents/copy-to-folder', protect, copyDocumentsToSubfolder);
 router.put('/:id/documents/reorder', protect, reorderSmartClientDocuments);
 router.post('/:id/documents/merge-pdf', protect, mergeSmartClientDocumentsToPdf);
 router.post('/:id/documents/:docId/move', protect, moveDocumentToSubfolder);
+router.post('/:id/case-intelligence/analyze', protect, analyzeSmartClientCase);
+router.post('/:id/case-intelligence/updates', protect, addCaseIntelligenceUpdate);
+router.put('/:id/case-intelligence/outcome', protect, updateCaseOutcome);
 router.post('/:id/ai-assistant', protect, aiAssistant);
 
 router.route('/:id/documents/:docId')

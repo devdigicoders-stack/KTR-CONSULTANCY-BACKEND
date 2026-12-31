@@ -486,6 +486,50 @@ Respond ONLY with valid JSON:
 };
 
 /**
+ * Shared Gemini caller with model fallback (gemini-2.5-flash -> gemini-2.0-flash)
+ * and automatic text-only retry if multimodal inlineData fails (e.g., encrypted PDF).
+ */
+const callGeminiWithFallback = async ({ apiKey, parts, textOnlyParts = null, timeoutMs = 45000 }) => {
+  const isVertexExpressKey = apiKey.startsWith('AQ.');
+  const models = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const buildUrls = (model) =>
+    isVertexExpressKey
+      ? [
+          `https://aiplatform.googleapis.com/v1/publishers/google/models/${model}:generateContent?key=${apiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`
+        ]
+      : [
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+          `https://aiplatform.googleapis.com/v1/publishers/google/models/${model}:generateContent?key=${apiKey}`
+        ];
+
+  let lastErrorMsg = '';
+  const tryPayloads = textOnlyParts ? [parts, textOnlyParts] : [parts];
+
+  for (const currentParts of tryPayloads) {
+    const payload = { contents: [{ role: 'user', parts: currentParts }] };
+    for (const model of models) {
+      for (const url of buildUrls(model)) {
+        try {
+          const resp = await axios.post(url, payload, { timeout: timeoutMs });
+          const text = resp?.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+          if (text) return { text, usedTextOnly: currentParts === textOnlyParts };
+        } catch (err) {
+          const status = err.response?.status;
+          const apiErr = err.response?.data?.error?.message || err.message;
+          lastErrorMsg = status ? `HTTP ${status}: ${apiErr}` : apiErr;
+          console.warn(`Gemini (${model}) attempt failed:`, lastErrorMsg);
+          // On 401/403 invalid key, no need to keep retrying other models
+          if (status === 401 || status === 403) break;
+        }
+      }
+    }
+  }
+
+  return { text: '', error: lastErrorMsg || 'No response from Gemini AI' };
+};
+
+/**
  * Smart AI Document Assistant: answers financial/banking/salary/ITR questions across folder documents
  * and parses natural-language commands (like merging or renaming documents).
  */
@@ -531,33 +575,37 @@ exports.runSmartAiAssistant = async ({ folder, prompt, selectedDocIds = [], uplo
     };
   }
 
-  // Pick target documents to attach (up to 4 files, <= 12MB total)
+  // Pick target documents to attach (up to 3 most relevant files, <= 8MB total)
   let targetDocs = selectedDocIds.length > 0
-    ? docs.filter(d => selectedDocIds.includes(d._id.toString()))
+    ? docs.filter(d => selectedDocIds.includes(d._id.toString())).slice(0, 3)
     : [...docs];
 
-  if (selectedDocIds.length === 0 && targetDocs.length > 4) {
+  if (selectedDocIds.length === 0 && targetDocs.length > 3) {
     const q = cleanPrompt.toLowerCase();
     const scored = targetDocs.map(d => {
       let score = 0;
-      const hay = `${d.aiTitle} ${d.detectedCategory} ${d.originalName}`.toLowerCase();
+      const hay = `${d.aiTitle} ${d.detectedCategory} ${d.originalName} ${d.extractedTextSnippet || ''}`.toLowerCase();
       if (/bank|balance|emi|deduction|bounce|ecs|nach|statement/.test(q) && /bank|statement/.test(hay)) score += 10;
       if (/salary|gross|net|pay|slip|form\s*16/.test(q) && /salary|slip|form\s*16|bank/.test(hay)) score += 10;
-      if (/itr|tax|computation|income|ay|fy/.test(q) && /itr|comp|balance|gst/.test(hay)) score += 10;
+      if (/itr|tax|computation|income|ay|fy|average/.test(q) && /itr|comp|balance|gst/.test(hay)) score += 10;
       if (/pan|aadhaar|kyc|dob/.test(q) && /pan|aadhaa?r/.test(hay)) score += 10;
       return { d, score };
     });
     scored.sort((a, b) => b.score - a.score);
-    targetDocs = scored.slice(0, 4).map(s => s.d);
+    targetDocs = scored.slice(0, 3).map(s => s.d);
   }
 
-  const parts = [];
-  const docCatalog = docs.map((d, idx) =>
-    `#${idx + 1} [ID: ${d._id}] Title: "${d.aiTitle}" | Category: ${d.detectedCategory} | FileType: ${d.fileType}`
-  ).join('\n');
+  const docCatalog = docs.map((d, idx) => {
+    const snip = d.extractedTextSnippet ? ` | TextSnippet: "${d.extractedTextSnippet.replace(/\s+/g, ' ').slice(0, 250)}"` : '';
+    return `#${idx + 1} [ID: ${d._id}] Title: "${d.aiTitle}" | Category: ${d.detectedCategory} | FileType: ${d.fileType}${snip}`;
+  }).join('\n');
+
+  const updatesBlock = (folder.caseUpdates || []).length > 0
+    ? `\nRecent Staff Updates & Queries:\n${folder.caseUpdates.slice(-6).map(u => `- [${u.updateType}] ${u.title || ''}: ${u.details}`).join('\n')}`
+    : '';
 
   const systemText = `You are an expert Indian Loan Underwriting & Financial Document AI Assistant for KTR Consultants.
-Client: ${folder.clientName} | Mobile: ${folder.mobile || 'N/A'} | DOB: ${folder.dob || 'N/A'} | Case Type: ${folder.caseType || 'N/A'} | Amount: ₹${folder.caseAmount || 0}
+Client: ${folder.clientName} | Mobile: ${folder.mobile || 'N/A'} | DOB: ${folder.dob || 'N/A'} | Case Type: ${folder.caseType || 'N/A'} | Amount: ₹${folder.caseAmount || 0}${updatesBlock}
 
 Documents in this client's folder:
 ${docCatalog || '(No documents)'}
@@ -565,12 +613,10 @@ ${docCatalog || '(No documents)'}
 User Request: "${cleanPrompt}"
 
 Instructions:
-1. If the user asks a question (e.g. average bank balance, last 6 months gross/net salary, regular EMI/ECS deductions, cheque bounces, ITR income summary, KYC details):
-   - Carefully read the attached PDF/Image documents and extract exact figures, dates, month-by-month tables, and calculations.
-   - Show clear bullet points / numbers in INR (₹) and mention if any month/page is missing.
-2. If the user gives a command to MERGE documents (e.g. "merge #1 and #2", "combine ITR and Computation"):
-   - Return action.type = "merge", action.docIds = [exact IDs from the list above], and action.newTitle = a clean title starting with "${getFirstName(folder.clientName)}".
-3. Otherwise set action.type = "none".
+1. Answer using evidence from the attached documents and text snippets. Distinguish verified facts from assumptions, and cite exact document titles (e.g. #1, #2).
+2. If the user asks for averages, totals, salary, EMI, or ITR income, show clear calculations in INR (₹) and mention if any document/year/page is missing or unreadable.
+3. If the user gives a command to MERGE documents (e.g. "merge #1 and #2", "combine ITR and Computation"), return action.type = "merge", action.docIds = [exact IDs], and action.newTitle starting with "${getFirstName(folder.clientName)}".
+4. Otherwise set action.type = "none".
 
 Respond ONLY with valid JSON:
 {
@@ -582,19 +628,18 @@ Respond ONLY with valid JSON:
   }
 }`;
 
-  parts.push({ text: systemText });
+  const parts = [{ text: systemText }];
+  const textOnlyParts = [{ text: systemText }];
 
   let totalBytes = 0;
   for (const d of targetDocs) {
     const filePath = path.join(uploadsDir, path.basename(d.fileUrl || ''));
     if (fs.existsSync(filePath)) {
       const st = fs.statSync(filePath);
-      if (st.size <= 10 * 1024 * 1024 && totalBytes + st.size <= 15 * 1024 * 1024) {
+      if (st.size <= 6 * 1024 * 1024 && totalBytes + st.size <= 8 * 1024 * 1024) {
         totalBytes += st.size;
         const mime = d.fileType === 'pdf' ? 'application/pdf' : 'image/jpeg';
-        parts.push({
-          text: `\n--- Attached Document: "${d.aiTitle}" (ID: ${d._id}) ---`
-        });
+        parts.push({ text: `\n--- Attached Document: "${d.aiTitle}" (ID: ${d._id}) ---` });
         parts.push({
           inlineData: {
             mimeType: mime,
@@ -605,29 +650,9 @@ Respond ONLY with valid JSON:
     }
   }
 
-  const payload = { contents: [{ role: 'user', parts }] };
-  const isVertexExpressKey = apiKey.startsWith('AQ.');
-  const endpoints = isVertexExpressKey
-    ? [
-        `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`
-      ]
-    : [
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
-        `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent?key=${apiKey}`
-      ];
+  const aiResp = await callGeminiWithFallback({ apiKey, parts, textOnlyParts, timeoutMs: 55000 });
+  const rawText = aiResp.text || '';
 
-  let resp = null;
-  for (const url of endpoints) {
-    try {
-      resp = await axios.post(url, payload, { timeout: 60000 });
-      if (resp?.data?.candidates?.[0]) break;
-    } catch (endpointErr) {
-      console.warn('Gemini AI Assistant endpoint failed:', endpointErr.response?.status || endpointErr.message);
-    }
-  }
-
-  const rawText = resp?.data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   if (!rawText) {
     const localAction = parseLocalMergeCommand();
     if (localAction) {
@@ -636,7 +661,7 @@ Respond ONLY with valid JSON:
         action: localAction
       };
     }
-    throw new Error('AI did not return a response. Please try selecting specific document(s) and asking again.');
+    throw new Error(`AI could not process the request (${aiResp.error}). Try selecting 1–3 specific documents and asking again.`);
   }
 
   const jsonMatch = rawText.match(/\{[\s\S]*\}/);
@@ -656,4 +681,212 @@ Respond ONLY with valid JSON:
     reply: rawText,
     action: { type: 'none' }
   };
+};
+
+/**
+ * AI Case Intelligence Engine:
+ * Analyzes a client folder using its documents, staff updates, and similar historical KTR cases
+ * to produce Pros, Cons, Missing Docs, Possible Banker Queries, Suggestions, and Similar Case Comparisons.
+ */
+exports.runCaseIntelligenceAnalysis = async ({ folder, historicalFolders = [], uploadsDir }) => {
+  const path = require('path');
+  const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+  const docs = folder?.documents || [];
+  const updates = folder?.caseUpdates || [];
+
+  // 1. Score & select top 5 similar historical KTR cases (only verifiedForLearning !== false)
+  const targetType = (folder.caseType || '').toLowerCase();
+  const targetAmt = Number(folder.caseAmount) || 0;
+  const similarScored = (historicalFolders || [])
+    .filter(h => String(h._id) !== String(folder._id) && h.caseOutcome?.verifiedForLearning !== false)
+    .map(h => {
+      let score = 0;
+      const hType = (h.caseType || '').toLowerCase();
+      if (targetType && hType) {
+        if (hType === targetType) score += 15;
+        else if (hType.includes(targetType) || targetType.includes(hType)) score += 10;
+        else {
+          const tWords = targetType.split(/\s+/).filter(w => w.length > 2);
+          const overlap = tWords.filter(w => hType.includes(w)).length;
+          score += overlap * 4;
+        }
+      }
+      const hAmt = Number(h.caseAmount) || 0;
+      if (targetAmt > 0 && hAmt > 0) {
+        const ratio = Math.min(targetAmt, hAmt) / Math.max(targetAmt, hAmt);
+        score += Math.round(ratio * 8);
+      }
+      if (h.caseOutcome?.status && h.caseOutcome.status !== 'In Progress') score += 5;
+      if ((h.caseUpdates || []).length > 0) score += 4;
+      return { h, score };
+    })
+    .filter(x => x.score > 0 || (x.h.caseUpdates || []).length > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
+
+  const fallbackSimilar = similarScored.map(({ h }) => {
+    const queries = (h.caseUpdates || []).filter(u => u.updateType === 'banker_query' || u.updateType === 'pending_doc');
+    const resolutions = (h.caseUpdates || []).filter(u => u.updateType === 'response' || u.updateType === 'correction' || u.updateType === 'sanction');
+    return {
+      folderId: h._id,
+      clientName: h.clientName,
+      caseType: h.caseType || 'Loan Case',
+      caseAmount: Number(h.caseAmount) || 0,
+      outcomeStatus: h.caseOutcome?.status || 'In Progress',
+      challenges: queries.map(q => q.details).slice(0, 2).join('; ') || h.caseOutcome?.rejectionReason || 'Standard underwriting checks',
+      solutions: resolutions.map(r => r.details).slice(0, 2).join('; ') || h.caseOutcome?.finalResolution || 'Completed documentation & clarification',
+      bankResponse: h.caseOutcome?.bankName ? `${h.caseOutcome.bankName} — ${h.caseOutcome.status}` : (h.caseOutcome?.status || 'In Progress')
+    };
+  });
+
+  // 2. Local rule-based baseline (used if Gemini key is missing or fails)
+  const buildLocalAnalysis = () => {
+    const cats = docs.map(d => (d.detectedCategory || d.aiTitle || '').toLowerCase());
+    const hasPan = cats.some(c => /pan/.test(c));
+    const hasAadhaar = cats.some(c => /aadhaa?r/.test(c));
+    const hasItr = cats.some(c => /itr|computation/.test(c));
+    const hasBank = cats.some(c => /bank|statement/.test(c));
+    const hasProperty = cats.some(c => /property|registry|deed|map|sanction/.test(c));
+    const unreadableDocs = docs.filter(d => d.isReadable === false);
+
+    const pros = [];
+    const cons = [];
+    const missingDocs = [];
+    const possibleBankerQueries = [];
+    const suggestions = [];
+
+    if (hasPan && hasAadhaar) pros.push(`Core KYC (PAN & Aadhaar) uploaded (${docs.filter(d => /pan|aadhaa?r/i.test(d.detectedCategory || '')).length} doc(s)).`);
+    if (hasItr) pros.push('Income tax / Computation records are available for eligibility calculation.');
+    if (hasBank) pros.push('Bank Statement uploaded to verify cash-flow and EMI servicing.');
+    if (folder.caseAmount > 0) pros.push(`Target loan requirement clearly specified (${folder.caseType || 'Loan'} — ₹${Number(folder.caseAmount).toLocaleString('en-IN')}).`);
+    if (pros.length === 0) pros.push('Client folder created with initial profile details.');
+
+    if (!hasPan) missingDocs.push('PAN Card is missing.');
+    if (!hasAadhaar) missingDocs.push('Aadhaar Card is missing.');
+    if (!hasItr) missingDocs.push('Latest 2–3 Years ITR & Computation of Income missing.');
+    if (!hasBank) missingDocs.push('Last 6–12 Months Bank Statement missing.');
+    if (/home|lap|property|bt|mortgage/i.test(targetType) && !hasProperty) {
+      missingDocs.push('Property Chain / Registry / Sanction Letter missing for secured/BT case.');
+    }
+    if (unreadableDocs.length > 0) {
+      cons.push(`${unreadableDocs.length} uploaded document(s) flagged as not clearly readable (${unreadableDocs.map(d => d.aiTitle).join(', ')}).`);
+      suggestions.push('Re-upload clearer scans for flagged unreadable documents before sharing with banker.');
+    }
+    if (missingDocs.length > 0) {
+      cons.push(`${missingDocs.length} key document category(ies) still pending, which may delay bank login.`);
+    }
+
+    const openQueries = updates.filter(u => u.updateType === 'banker_query' && u.status !== 'resolved');
+    if (openQueries.length > 0) {
+      cons.push(`${openQueries.length} open banker query/objection needs resolution.`);
+    }
+
+    possibleBankerQueries.push('Verification of 6–12 month Average Bank Balance & regular EMI/ECS obligations.');
+    if (/bt|balance\s*transfer/i.test(targetType)) {
+      possibleBankerQueries.push('Existing lender Sanction Letter, 12-month repayment track & Foreclosure/LOD list.');
+    }
+    if (hasItr) {
+      possibleBankerQueries.push('Consistency between ITR/Computation income and bank statement credits.');
+    }
+
+    if (missingDocs.length > 0) suggestions.push('Complete missing documents first and arrange serial order before generating Banker Share Link.');
+    suggestions.push('Use Ask AI to calculate 3-year average ITR income and 6-month Average Bank Balance before bank submission.');
+
+    return {
+      pros,
+      cons: cons.length ? cons : ['No major red flags detected from metadata; verify financial ratios inside documents.'],
+      missingDocs,
+      possibleBankerQueries,
+      suggestions,
+      factsVsAssumptions: `Facts: ${docs.length} document(s) uploaded, ${updates.length} staff update(s) logged. Assumptions: Standard bank underwriting checklist applied for ${folder.caseType || 'Loan'} cases.`,
+      confidenceNote: apiKey ? 'Baseline Rule Analysis (AI retry available)' : 'Local Rule Analysis (Configure GEMINI_API_KEY for deep document-level intelligence)',
+      similarCases: fallbackSimilar,
+      lastAnalyzedAt: new Date()
+    };
+  };
+
+  if (!apiKey) {
+    return buildLocalAnalysis();
+  }
+
+  const docListText = docs.map((d, idx) =>
+    `#${idx + 1} "${d.aiTitle}" | Category: ${d.detectedCategory} | Readable: ${d.isReadable === false ? 'NO (Unclear)' : 'Yes'}${d.extractedTextSnippet ? ` | Snippet: ${d.extractedTextSnippet.replace(/\s+/g, ' ').slice(0, 220)}` : ''}`
+  ).join('\n');
+
+  const updatesText = updates.map(u =>
+    `- [${u.updateType}] ${u.title ? u.title + ': ' : ''}${u.details} (Status: ${u.status || 'open'})`
+  ).join('\n');
+
+  const historyText = fallbackSimilar.map((s, i) =>
+    `Case ${i + 1}: ${s.clientName} | ${s.caseType} | ₹${s.caseAmount} | Outcome: ${s.outcomeStatus} | Challenges: ${s.challenges} | Solutions: ${s.solutions} | Bank: ${s.bankResponse}`
+  ).join('\n');
+
+  const promptText = `You are KTR Consultants' Senior Loan Underwriting & Case Intelligence AI.
+Analyze this client case using ONLY verified facts from the case profile, documents, staff updates, and KTR's similar historical cases.
+
+Current Case:
+- Client: ${folder.clientName} | DOB: ${folder.dob || 'N/A'} | Case Type: ${folder.caseType || 'N/A'} | Amount: ₹${folder.caseAmount || 0}
+- Outcome Status: ${folder.caseOutcome?.status || 'In Progress'}
+
+Uploaded Documents (${docs.length}):
+${docListText || '(None yet)'}
+
+Staff Updates / Queries / Observations (${updates.length}):
+${updatesText || '(None yet)'}
+
+Similar Historical KTR Cases:
+${historyText || '(No historical cases matched yet)'}
+
+Return ONLY valid JSON with concise, actionable, evidence-based bullet points:
+{
+  "pros": ["..."],
+  "cons": ["..."],
+  "missingDocs": ["..."],
+  "possibleBankerQueries": ["..."],
+  "suggestions": ["..."],
+  "factsVsAssumptions": "Clear 2-3 sentence distinction between verified facts from documents/history vs assumptions.",
+  "confidenceNote": "High / Medium / Low with brief reason"
+}`;
+
+  const parts = [{ text: promptText }];
+  const textOnlyParts = [{ text: promptText }];
+
+  // Attach up to 2 key docs for deeper inspection (<= 5MB total)
+  let totalBytes = 0;
+  for (const d of docs.slice(0, 2)) {
+    const filePath = path.join(uploadsDir, path.basename(d.fileUrl || ''));
+    if (fs.existsSync(filePath)) {
+      const st = fs.statSync(filePath);
+      if (st.size <= 3 * 1024 * 1024 && totalBytes + st.size <= 5 * 1024 * 1024) {
+        totalBytes += st.size;
+        const mime = d.fileType === 'pdf' ? 'application/pdf' : 'image/jpeg';
+        parts.push({ inlineData: { mimeType: mime, data: fs.readFileSync(filePath).toString('base64') } });
+      }
+    }
+  }
+
+  const aiResp = await callGeminiWithFallback({ apiKey, parts, textOnlyParts, timeoutMs: 45000 });
+  if (aiResp.text) {
+    const m = aiResp.text.match(/\{[\s\S]*\}/);
+    if (m) {
+      try {
+        const parsed = JSON.parse(m[0]);
+        return {
+          pros: Array.isArray(parsed.pros) ? parsed.pros : [],
+          cons: Array.isArray(parsed.cons) ? parsed.cons : [],
+          missingDocs: Array.isArray(parsed.missingDocs) ? parsed.missingDocs : [],
+          possibleBankerQueries: Array.isArray(parsed.possibleBankerQueries) ? parsed.possibleBankerQueries : [],
+          suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+          factsVsAssumptions: parsed.factsVsAssumptions || '',
+          confidenceNote: parsed.confidenceNote || 'Evidence-based AI Analysis',
+          similarCases: fallbackSimilar,
+          lastAnalyzedAt: new Date()
+        };
+      } catch {
+        // Fallback below
+      }
+    }
+  }
+
+  return buildLocalAnalysis();
 };

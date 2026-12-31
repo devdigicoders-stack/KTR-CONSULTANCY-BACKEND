@@ -103,6 +103,61 @@ const smartClientFolderSchema = new mongoose.Schema(
       default: 0
     },
     documents: [smartDocumentSchema],
+    caseUpdates: [
+      {
+        updateType: {
+          type: String,
+          enum: ['banker_query', 'pending_doc', 'response', 'correction', 'observation', 'sanction', 'rejection', 'disbursement'],
+          default: 'observation'
+        },
+        title: { type: String, default: '' },
+        details: { type: String, required: true },
+        bankName: { type: String, default: '' },
+        status: { type: String, enum: ['open', 'resolved', 'pending'], default: 'open' },
+        sanctionAmount: { type: Number, default: 0 },
+        disbursementAmount: { type: Number, default: 0 },
+        updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+        updatedByName: { type: String, default: 'Staff' },
+        createdAt: { type: Date, default: Date.now }
+      }
+    ],
+    caseOutcome: {
+      status: {
+        type: String,
+        enum: ['In Progress', 'Sanctioned', 'Disbursed', 'Rejected', 'Closed'],
+        default: 'In Progress'
+      },
+      sanctionAmount: { type: Number, default: 0 },
+      disbursementAmount: { type: Number, default: 0 },
+      bankName: { type: String, default: '' },
+      rejectionReason: { type: String, default: '' },
+      finalResolution: { type: String, default: '' },
+      verifiedForLearning: { type: Boolean, default: true },
+      updatedByName: { type: String, default: '' },
+      updatedAt: { type: Date }
+    },
+    aiAnalysis: {
+      pros: [String],
+      cons: [String],
+      missingDocs: [String],
+      possibleBankerQueries: [String],
+      suggestions: [String],
+      factsVsAssumptions: { type: String, default: '' },
+      confidenceNote: { type: String, default: '' },
+      similarCases: [
+        {
+          folderId: { type: mongoose.Schema.Types.ObjectId, ref: 'SmartClientFolder' },
+          clientName: String,
+          caseType: String,
+          caseAmount: Number,
+          outcomeStatus: String,
+          challenges: String,
+          solutions: String,
+          bankResponse: String
+        }
+      ],
+      lastAnalyzedAt: { type: Date }
+    },
     subfolders: [
       {
         name: { type: String, required: true, trim: true },

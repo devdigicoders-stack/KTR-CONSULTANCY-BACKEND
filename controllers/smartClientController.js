@@ -3,7 +3,12 @@ const path = require('path');
 const crypto = require('crypto');
 const SmartClientFolder = require('../models/SmartClientFolder');
 const ShareLink = require('../models/ShareLink');
-const { classifyDocumentWithAI, learnFromStaffRename, runSmartAiAssistant } = require('../utils/aiDocClassifier');
+const {
+  classifyDocumentWithAI,
+  learnFromStaffRename,
+  runSmartAiAssistant,
+  runCaseIntelligenceAnalysis
+} = require('../utils/aiDocClassifier');
 const { mergeAadhaarFilesToPdf } = require('../utils/aadhaarMerger');
 
 const UPLOADS_DIR = path.join(__dirname, '../uploads');
@@ -203,6 +208,21 @@ exports.createSmartClientFolder = async (req, res) => {
       createdByName: uploaderName
     });
 
+    try {
+      const historicalFolders = await SmartClientFolder.find({ isDeleted: { $ne: true }, _id: { $ne: folder._id } })
+        .sort({ updatedAt: -1 })
+        .limit(40)
+        .lean();
+      folder.aiAnalysis = await runCaseIntelligenceAnalysis({
+        folder: folder.toObject(),
+        historicalFolders,
+        uploadsDir: UPLOADS_DIR
+      });
+      await folder.save();
+    } catch (intelErr) {
+      console.warn('Auto Case Intelligence on create skipped:', intelErr.message);
+    }
+
     res.status(201).json({
       success: true,
       message: docs.length > 0
@@ -277,6 +297,21 @@ exports.uploadToSmartClientFolder = async (req, res) => {
     const combined = [...(folder.documents || []).map(d => d.toObject ? d.toObject() : d), ...newDocs];
     folder.documents = await consolidateAadhaarDocsInFolder(combined, folder.clientName, userId, uploaderName);
     await folder.save();
+
+    try {
+      const historicalFolders = await SmartClientFolder.find({ isDeleted: { $ne: true }, _id: { $ne: folder._id } })
+        .sort({ updatedAt: -1 })
+        .limit(40)
+        .lean();
+      folder.aiAnalysis = await runCaseIntelligenceAnalysis({
+        folder: folder.toObject(),
+        historicalFolders,
+        uploadsDir: UPLOADS_DIR
+      });
+      await folder.save();
+    } catch (intelErr) {
+      console.warn('Auto Case Intelligence on upload skipped:', intelErr.message);
+    }
 
     res.json({
       success: true,
@@ -847,6 +882,159 @@ exports.mergeSmartClientDocumentsToPdf = async (req, res) => {
     });
   } catch (error) {
     console.error('Merge Smart Client Docs Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Run / refresh AI Case Intelligence analysis using documents, staff updates & historical KTR cases
+// @route   POST /api/smart-clients/:id/case-intelligence/analyze
+// @access  Private (Staff/Admin)
+exports.analyzeSmartClientCase = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const historicalFolders = await SmartClientFolder.find({
+      isDeleted: { $ne: true },
+      _id: { $ne: folder._id }
+    })
+      .sort({ updatedAt: -1 })
+      .limit(50)
+      .lean();
+
+    folder.aiAnalysis = await runCaseIntelligenceAnalysis({
+      folder: folder.toObject(),
+      historicalFolders,
+      uploadsDir: UPLOADS_DIR
+    });
+    await folder.save();
+
+    res.json({ success: true, message: 'AI Case Intelligence updated!', data: folder });
+  } catch (error) {
+    console.error('Analyze Case Intelligence Error:', error);
+    res.status(500).json({ success: false, message: 'Failed to analyze case: ' + error.message });
+  }
+};
+
+// @desc    Add staff update (banker query, pending doc, response, correction, observation, sanction, rejection, disbursement)
+// @route   POST /api/smart-clients/:id/case-intelligence/updates
+// @access  Private (Staff/Admin)
+exports.addCaseIntelligenceUpdate = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const {
+      updateType = 'observation',
+      title = '',
+      details = '',
+      bankName = '',
+      status = 'open',
+      sanctionAmount = 0,
+      disbursementAmount = 0
+    } = req.body;
+
+    if (!details || !details.trim()) {
+      return res.status(400).json({ success: false, message: 'Update details are required.' });
+    }
+
+    folder.caseUpdates = folder.caseUpdates || [];
+    folder.caseUpdates.push({
+      updateType,
+      title: title.trim(),
+      details: details.trim(),
+      bankName: bankName.trim(),
+      status,
+      sanctionAmount: Number(sanctionAmount) || 0,
+      disbursementAmount: Number(disbursementAmount) || 0,
+      updatedBy: req.user?._id || req.adminId,
+      updatedByName: req.user?.name || 'Staff',
+      createdAt: new Date()
+    });
+
+    // Auto-sync caseOutcome if sanction / rejection / disbursement logged
+    folder.caseOutcome = folder.caseOutcome || {};
+    if (updateType === 'sanction') {
+      folder.caseOutcome.status = 'Sanctioned';
+      if (Number(sanctionAmount) > 0) folder.caseOutcome.sanctionAmount = Number(sanctionAmount);
+      if (bankName.trim()) folder.caseOutcome.bankName = bankName.trim();
+    } else if (updateType === 'disbursement') {
+      folder.caseOutcome.status = 'Disbursed';
+      if (Number(disbursementAmount) > 0) folder.caseOutcome.disbursementAmount = Number(disbursementAmount);
+      if (bankName.trim()) folder.caseOutcome.bankName = bankName.trim();
+    } else if (updateType === 'rejection') {
+      folder.caseOutcome.status = 'Rejected';
+      folder.caseOutcome.rejectionReason = details.trim();
+      if (bankName.trim()) folder.caseOutcome.bankName = bankName.trim();
+    }
+    folder.caseOutcome.updatedByName = req.user?.name || 'Staff';
+    folder.caseOutcome.updatedAt = new Date();
+
+    await folder.save();
+    res.status(201).json({ success: true, message: 'Case update added!', data: folder });
+  } catch (error) {
+    console.error('Add Case Update Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Update final case outcome & (Admin-only) verifiedForLearning toggle
+// @route   PUT /api/smart-clients/:id/case-intelligence/outcome
+// @access  Private (Staff/Admin)
+exports.updateCaseOutcome = async (req, res) => {
+  try {
+    const folder = await SmartClientFolder.findById(req.params.id);
+    if (!folder) {
+      return res.status(404).json({ success: false, message: 'Client folder not found' });
+    }
+    const {
+      status,
+      sanctionAmount,
+      disbursementAmount,
+      bankName,
+      rejectionReason,
+      finalResolution,
+      verifiedForLearning
+    } = req.body;
+
+    folder.caseOutcome = folder.caseOutcome || {};
+    if (status) folder.caseOutcome.status = status;
+    if (sanctionAmount !== undefined) folder.caseOutcome.sanctionAmount = Number(sanctionAmount) || 0;
+    if (disbursementAmount !== undefined) folder.caseOutcome.disbursementAmount = Number(disbursementAmount) || 0;
+    if (bankName !== undefined) folder.caseOutcome.bankName = String(bankName).trim();
+    if (rejectionReason !== undefined) folder.caseOutcome.rejectionReason = String(rejectionReason).trim();
+    if (finalResolution !== undefined) folder.caseOutcome.finalResolution = String(finalResolution).trim();
+    if (typeof verifiedForLearning === 'boolean' && req.user?.role === 'admin') {
+      folder.caseOutcome.verifiedForLearning = verifiedForLearning;
+    }
+    folder.caseOutcome.updatedByName = req.user?.name || 'Staff';
+    folder.caseOutcome.updatedAt = new Date();
+
+    await folder.save();
+    res.json({ success: true, message: 'Case outcome updated!', data: folder });
+  } catch (error) {
+    console.error('Update Case Outcome Error:', error);
+    res.status(500).json({ success: false, message: 'Server error: ' + error.message });
+  }
+};
+
+// @desc    Admin-Only: View & manage AI historical learning knowledge base
+// @route   GET /api/smart-clients/admin/ai-knowledge
+// @access  Private (Admin Only)
+exports.getAiKnowledgeStats = async (req, res) => {
+  try {
+    if (req.user?.role !== 'admin') {
+      return res.status(403).json({ success: false, message: 'Admin access required' });
+    }
+    const folders = await SmartClientFolder.find({ isDeleted: { $ne: true } })
+      .select('clientName caseType caseAmount caseOutcome caseUpdates documents updatedAt')
+      .sort({ updatedAt: -1 })
+      .lean();
+    res.json({ success: true, data: folders });
+  } catch (error) {
+    console.error('AI Knowledge Stats Error:', error);
     res.status(500).json({ success: false, message: 'Server error: ' + error.message });
   }
 };
