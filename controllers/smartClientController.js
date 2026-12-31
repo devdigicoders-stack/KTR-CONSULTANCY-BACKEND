@@ -175,21 +175,42 @@ exports.createSmartClientFolder = async (req, res) => {
     const userId = req.user?._id || req.adminId;
 
     const existingTitles = new Set();
-    let docs = [];
+    // Classify in parallel (batches of 4) so multi-file uploads finish in ~1-3s instead of timing out
+    const classifyResults = new Array(uploadedFiles.length);
+    for (let start = 0; start < uploadedFiles.length; start += 4) {
+      const slice = uploadedFiles.slice(start, start + 4);
+      const batchOut = await Promise.all(
+        slice.map((file, offset) => {
+          const idx = start + offset;
+          const meta = imageMetas[idx] || {};
+          const origFile = typeof meta.originalFileIndex === 'number' ? originalFiles[meta.originalFileIndex] : null;
+          const extractedText = extractedTexts[idx] || '';
+          return classifyDocumentWithAI({
+            clientName: clientName.trim(),
+            originalName: meta.originalName || origFile?.originalname || file.originalname,
+            extractedText,
+            filePath: file.path,
+            mimeType: file.mimetype
+          }).catch(() => ({
+            aiTitle: `${clientName.trim().split(/\s+/)[0] || 'Client'} ${(file.originalname || 'Document').replace(/\.[^/.]+$/, '')}`,
+            detectedCategory: 'Other Document',
+            detectedSubInfo: 'Fallback',
+            confidence: 'low'
+          }));
+        })
+      );
+      batchOut.forEach((resItem, offset) => {
+        classifyResults[start + offset] = resItem;
+      });
+    }
 
+    let docs = [];
     for (let i = 0; i < uploadedFiles.length; i++) {
       const file = uploadedFiles[i];
       const meta = imageMetas[i] || {};
       const origFile = typeof meta.originalFileIndex === 'number' ? originalFiles[meta.originalFileIndex] : null;
       const extractedText = extractedTexts[i] || '';
-      const aiResult = await classifyDocumentWithAI({
-        clientName: clientName.trim(),
-        originalName: meta.originalName || origFile?.originalname || file.originalname,
-        extractedText,
-        filePath: file.path,
-        mimeType: file.mimetype
-      });
-
+      const aiResult = classifyResults[i];
       const finalTitle = ensureUniqueAiTitle(aiResult.aiTitle, existingTitles);
       docs.push(buildDocEntry({ file, originalFile: origFile, meta, aiResult, finalTitle, extractedText, userId, uploaderName }));
     }
@@ -208,20 +229,23 @@ exports.createSmartClientFolder = async (req, res) => {
       createdByName: uploaderName
     });
 
-    try {
-      const historicalFolders = await SmartClientFolder.find({ isDeleted: { $ne: true }, _id: { $ne: folder._id } })
-        .sort({ updatedAt: -1 })
-        .limit(40)
-        .lean();
-      folder.aiAnalysis = await runCaseIntelligenceAnalysis({
-        folder: folder.toObject(),
-        historicalFolders,
-        uploadsDir: UPLOADS_DIR
-      });
-      await folder.save();
-    } catch (intelErr) {
-      console.warn('Auto Case Intelligence on create skipped:', intelErr.message);
-    }
+    // Run AI Case Intelligence in background so folder creation never times out
+    setImmediate(async () => {
+      try {
+        const historicalFolders = await SmartClientFolder.find({ isDeleted: { $ne: true }, _id: { $ne: folder._id } })
+          .sort({ updatedAt: -1 })
+          .limit(30)
+          .lean();
+        const analysis = await runCaseIntelligenceAnalysis({
+          folder: folder.toObject(),
+          historicalFolders,
+          uploadsDir: UPLOADS_DIR
+        });
+        await SmartClientFolder.findByIdAndUpdate(folder._id, { aiAnalysis: analysis });
+      } catch (intelErr) {
+        console.warn('Auto Case Intelligence on create skipped:', intelErr.message);
+      }
+    });
 
     res.status(201).json({
       success: true,
@@ -266,19 +290,41 @@ exports.uploadToSmartClientFolder = async (req, res) => {
       (folder.documents || []).map(d => (d.aiTitle || '').toLowerCase())
     );
 
+    const classifyResults = new Array(uploadedFiles.length);
+    for (let start = 0; start < uploadedFiles.length; start += 4) {
+      const slice = uploadedFiles.slice(start, start + 4);
+      const batchOut = await Promise.all(
+        slice.map((file, offset) => {
+          const idx = start + offset;
+          const meta = imageMetas[idx] || {};
+          const origFile = typeof meta.originalFileIndex === 'number' ? originalFiles[meta.originalFileIndex] : null;
+          const extractedText = extractedTexts[idx] || '';
+          return classifyDocumentWithAI({
+            clientName: folder.clientName,
+            originalName: meta.originalName || origFile?.originalname || file.originalname,
+            extractedText,
+            filePath: file.path,
+            mimeType: file.mimetype
+          }).catch(() => ({
+            aiTitle: `${(folder.clientName || 'Client').trim().split(/\s+/)[0] || 'Client'} ${(file.originalname || 'Document').replace(/\.[^/.]+$/, '')}`,
+            detectedCategory: 'Other Document',
+            detectedSubInfo: 'Fallback',
+            confidence: 'low'
+          }));
+        })
+      );
+      batchOut.forEach((resItem, offset) => {
+        classifyResults[start + offset] = resItem;
+      });
+    }
+
     const newDocs = [];
     for (let i = 0; i < uploadedFiles.length; i++) {
       const file = uploadedFiles[i];
       const meta = imageMetas[i] || {};
       const origFile = typeof meta.originalFileIndex === 'number' ? originalFiles[meta.originalFileIndex] : null;
       const extractedText = extractedTexts[i] || '';
-      const aiResult = await classifyDocumentWithAI({
-        clientName: folder.clientName,
-        originalName: meta.originalName || origFile?.originalname || file.originalname,
-        extractedText,
-        filePath: file.path,
-        mimeType: file.mimetype
-      });
+      const aiResult = classifyResults[i];
 
       const finalTitle = ensureUniqueAiTitle(aiResult.aiTitle, existingTitles);
       newDocs.push(buildDocEntry({
@@ -298,20 +344,23 @@ exports.uploadToSmartClientFolder = async (req, res) => {
     folder.documents = await consolidateAadhaarDocsInFolder(combined, folder.clientName, userId, uploaderName);
     await folder.save();
 
-    try {
-      const historicalFolders = await SmartClientFolder.find({ isDeleted: { $ne: true }, _id: { $ne: folder._id } })
-        .sort({ updatedAt: -1 })
-        .limit(40)
-        .lean();
-      folder.aiAnalysis = await runCaseIntelligenceAnalysis({
-        folder: folder.toObject(),
-        historicalFolders,
-        uploadsDir: UPLOADS_DIR
-      });
-      await folder.save();
-    } catch (intelErr) {
-      console.warn('Auto Case Intelligence on upload skipped:', intelErr.message);
-    }
+    // Run AI Case Intelligence in background so uploads stay fast
+    setImmediate(async () => {
+      try {
+        const historicalFolders = await SmartClientFolder.find({ isDeleted: { $ne: true }, _id: { $ne: folder._id } })
+          .sort({ updatedAt: -1 })
+          .limit(30)
+          .lean();
+        const analysis = await runCaseIntelligenceAnalysis({
+          folder: folder.toObject(),
+          historicalFolders,
+          uploadsDir: UPLOADS_DIR
+        });
+        await SmartClientFolder.findByIdAndUpdate(folder._id, { aiAnalysis: analysis });
+      } catch (intelErr) {
+        console.warn('Auto Case Intelligence on upload skipped:', intelErr.message);
+      }
+    });
 
     res.json({
       success: true,
